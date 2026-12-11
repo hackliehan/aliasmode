@@ -1268,14 +1268,23 @@ export async function operatePersistentContext(browser, context, operation, payl
     const handler = async (route) => {
       if (route.request().url() !== url) return route.abort();
       intercepted = true;
-      return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Fingerprint</title>" });
+      // Run the probe in the document's realm; Firefox's automation realm wraps Canvas and Audio.
+      const probe = payload.fingerprintScript.replace(/<\/script/gi, "<\\/script");
+      const body = `<!doctype html><title>Fingerprint</title><pre id="sample"></pre><script>
+        Promise.resolve().then(() => (${probe})).then(
+          (sample) => { document.getElementById("sample").textContent = JSON.stringify(sample); },
+          () => { document.getElementById("sample").textContent = '{"errors":{"probe":"fingerprint probe failed"}}'; },
+        );
+      </script>`;
+      return route.fulfill({ status: 200, contentType: "text/html", body });
     };
     try {
       await page.route("**/*", handler);
       if (empty) await replaceDocument(page, url, timeout);
       else await page.goto(url, { waitUntil: "domcontentloaded", timeout });
       if (!intercepted || page.url() !== url) throw new Error("fingerprint document was not fulfilled locally");
-      return await page.evaluate(payload.fingerprintScript);
+      const result = await page.locator("#sample:not(:empty)").textContent({ timeout });
+      return JSON.parse(result);
     } finally {
       if (empty) await replaceDocument(page, "about:blank", 5_000).catch(() => {});
       await page.unroute("**/*", handler).catch(() => {});

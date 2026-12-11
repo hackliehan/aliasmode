@@ -29,6 +29,7 @@ import { assertValidProfile } from "./profile-validation.ts";
 import { mergeCookies } from "./parse.ts";
 import type { LibraryProxy, SavedProxyCheck } from "./proxy-library-types.ts";
 import type { FingerprintPreset } from "./fingerprint-presets.ts";
+import type { FingerprintBaseline } from "./fingerprint-capture.ts";
 
 export class ProfileStore {
   private db: Database;
@@ -212,6 +213,12 @@ export class ProfileStore {
       "display_scale REAL NOT NULL DEFAULT 0",
       "block_media INTEGER NOT NULL DEFAULT 0",
       "identity_json TEXT NOT NULL DEFAULT ''",
+      "fp_baseline_json TEXT NOT NULL DEFAULT ''",
+      "kernel_build_id TEXT NOT NULL DEFAULT ''",
+      "kernel_major INTEGER NOT NULL DEFAULT 0",
+      "kernel_build_floor TEXT NOT NULL DEFAULT ''",
+      "kernel_restore_pending INTEGER NOT NULL DEFAULT 0",
+      "closed_session_launch_at INTEGER NOT NULL DEFAULT 0",
     ]) {
       try {
         this.db.exec(`ALTER TABLE profiles ADD COLUMN ${col}`);
@@ -380,14 +387,19 @@ export class ProfileStore {
     this.db
       .query(
         `INSERT INTO profiles
-           (id, engine, chromium_runtime, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
+           (id, engine, chromium_runtime, kernel_build_id, hardware_json, firefox_config_json, acc_id, name, "group", platform, username, password, email, email_password, twofa, proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone, timezone_manual, locale_manual, block_media, locale,
             screen_width, screen_height, fingerprint_seed, platform_os, fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded, created_at)
          -- fp_verdict_json is literal '': a verdict is a COMPUTED fact, written
          -- only by saveObservedFingerprint from a real measurement. If a caller
          -- could supply one, an import could hand itself a "verified" badge and
          -- the badge would mean nothing.
-         VALUES ($id,$engine,$chromiumRuntime,$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
+         VALUES ($id,$engine,$chromiumRuntime,COALESCE($kernelBuildId,''),$hardware,$firefox,$acc,$name,$group,$platform,$user,$pass,$email,$emailPass,$twofa,$proxy,$proxyError,$ext,$tags,$customNo,$ua,$tz,$tzManual,$localeManual,$blockMedia,$locale,$w,$h,$seed,$platformOs,$fpObserved,$fpExpected,'',$cookies,$seeded,$created)
          ON CONFLICT(id) DO UPDATE SET
+           kernel_restore_pending=CASE
+             WHEN $kernelBuildId IS NOT NULL AND $kernelBuildId <> kernel_build_id
+               AND closed_session_launch_at > 0 AND closed_session_launch_at = last_open_at THEN 1
+             ELSE kernel_restore_pending END,
+           kernel_build_id=COALESCE($kernelBuildId,kernel_build_id),
            engine=$engine, firefox_config_json=$firefox, hardware_json=$hardware, timezone_manual=$tzManual, locale_manual=$localeManual, block_media=$blockMedia,
            acc_id=$acc, name=$name, "group"=$group, platform=$platform, username=$user, password=$pass,
            email=$email, email_password=$emailPass, twofa=$twofa,
@@ -433,6 +445,7 @@ export class ProfileStore {
         $id: p.id,
         $engine: browser.engine,
         $chromiumRuntime: chromiumRuntime ?? "",
+        $kernelBuildId: p.kernelBuildId ?? null,
         $hardware: hardwareJson,
         $firefox: browser.firefox ? JSON.stringify(browser.firefox) : "",
         $acc: p.accId,
@@ -610,7 +623,8 @@ export class ProfileStore {
   private clearSavedIdentity(id: string): void {
     this.db.query(
       `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
-         seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
+         seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '',
+         fp_verdict_json = '', fp_baseline_json = '', kernel_restore_pending = 0, closed_session_launch_at = 0
        WHERE id = ?`,
     ).run(id);
   }
@@ -663,8 +677,18 @@ export class ProfileStore {
   }
 
   /** Capturing live state must never arm an import restore. */
-  saveSessionBundle(id: string, bundle: string): void {
-    this.db.query(`UPDATE profiles SET session_json = ? WHERE id = ?`).run(bundle, id);
+  saveSessionBundle(id: string, bundle: string, closedLaunchAt = 0): void {
+    this.db.query(`UPDATE profiles SET session_json = ?, closed_session_launch_at = ? WHERE id = ?`).run(bundle, closedLaunchAt, id);
+  }
+
+  getKernelSwitchSession(id: string): string | null {
+    return this.db.query<{ session_json: string }, [string]>(
+      "SELECT session_json FROM profiles WHERE id = ? AND kernel_restore_pending = 1",
+    ).get(id)?.session_json || null;
+  }
+
+  markKernelSwitchRestored(id: string, bundle: string): void {
+    this.db.query("UPDATE profiles SET kernel_restore_pending = 0 WHERE id = ? AND session_json = ?").run(id, bundle);
   }
 
   markSessionRestored(id: string, bundle: string): void {
@@ -786,6 +810,39 @@ export class ProfileStore {
     this.db
       .query(`UPDATE profiles SET fp_observed_json = ?, fp_verdict_json = ? WHERE id = ?`)
       .run(JSON.stringify(observed), verdict ? JSON.stringify(verdict) : "", profileId);
+  }
+
+  getFingerprintBaseline(id: string): FingerprintBaseline | undefined {
+    const row = this.db.query<{ value: string }, [string]>("SELECT fp_baseline_json AS value FROM profiles WHERE id = ?").get(id);
+    return row?.value ? JSON.parse(row.value) as FingerprintBaseline : undefined;
+  }
+
+  saveFingerprintBaseline(id: string, baseline: FingerprintBaseline): void {
+    this.db.query("UPDATE profiles SET fp_baseline_json = ? WHERE id = ?").run(JSON.stringify(baseline), id);
+  }
+
+  kernelMajor(id: string): number {
+    return this.db.query<{ major: number }, [string]>("SELECT kernel_major AS major FROM profiles WHERE id = ?").get(id)?.major ?? 0;
+  }
+
+  kernelBuildFloor(id: string): string | undefined {
+    return this.db.query<{ build: string }, [string]>(
+      "SELECT kernel_build_floor AS build FROM profiles WHERE id = ?",
+    ).get(id)?.build || undefined;
+  }
+
+  markKernelMajor(id: string, major: number, build?: string): void {
+    this.db.query(`UPDATE profiles SET
+      kernel_build_floor = CASE WHEN ? >= kernel_major THEN COALESCE(?, kernel_build_floor) ELSE kernel_build_floor END,
+      kernel_major = MAX(kernel_major, ?) WHERE id = ?`).run(major, build ?? null, major, id);
+  }
+
+  kernelReferenced(buildId: string, family: string, isDefault: boolean): boolean {
+    return !!this.db.query(`SELECT 1 FROM profiles WHERE kernel_build_id = ?
+      OR (? AND kernel_build_id = '' AND CASE
+        WHEN engine = 'firefox' THEN 'firefox'
+        WHEN chromium_runtime = 'aliasmode' THEN 'aliasmode' ELSE 'cloakbrowser' END = ?) LIMIT 1`
+    ).get(buildId, isDefault ? 1 : 0, family);
   }
 
   /** Delete a profile and its launch row. Returns true if a row was removed. */
@@ -1300,6 +1357,7 @@ function rowToProfile(row: any): Profile {
     id: row.id,
     engine: browser.engine,
     ...(row.chromium_runtime ? { chromiumRuntime: normalizeChromiumRuntime(row.chromium_runtime, browser.engine) } : {}),
+    ...(row.kernel_build_id ? { kernelBuildId: row.kernel_build_id } : {}),
     ...(row.hardware_json ? { hardware: normalizeProfileHardware(JSON.parse(row.hardware_json)) } : {}),
     ...(row.identity_json ? { identity: normalizeProfileIdentity(JSON.parse(row.identity_json)) } : {}),
     ...(browser.firefox ? { firefox: browser.firefox } : {}),

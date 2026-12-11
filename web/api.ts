@@ -62,6 +62,7 @@ export interface UiProfile {
   running: boolean;
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
+  proxyRelayStatus?: "recovering" | "failed";
   /** Local mode: cookies added while closed; the next start sets them. */
   pendingCookieCount?: number;
   debugPort?: number;
@@ -817,6 +818,7 @@ export async function checkProxy(proxy: ProxyCheckInput): Promise<ProxyCheckResu
 }
 
 export interface NewProfileInput {
+  kernelBuildId?: string;
   proxyId?: string | null;
   generatedSeed?: string;
   name?: string;
@@ -901,6 +903,8 @@ export async function fetchDiagnose(): Promise<DiagnoseReport | null> {
 
 // ---- Edit one profile (full detail, incl. secrets — loopback-only) ----------
 export interface EditProfile {
+  kernelBuildId?: string;
+  fingerprintBaseline?: import("../fingerprint-capture.ts").FingerprintBaseline;
   proxyId?: string | null;
   id: string;
   name: string;

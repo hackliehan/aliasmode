@@ -246,7 +246,7 @@ test("New and Edit profile dialogs check proxies and show only relevant provider
   expect(app).toContain("generation === editProxyCheckGeneration.current");
   expect(app).toContain("createProxyCheckGeneration.current++");
   expect(app).toContain("editProxyCheckGeneration.current++");
-  expect(createModal).toContain('className="btn primary" disabled={creating}');
+  expect(createModal).toContain('className="btn primary" disabled={creating || generatingProxySeed}');
   expect(editModal).toContain('className="btn primary" disabled={editSaving || editLoading || timezoneBusy}');
   for (const tone of ["working", "unstable", "failed", "unavailable"]) {
     expect(styles).toContain(`.proxy-check-result.${tone}`);
@@ -304,7 +304,7 @@ test("dashboard selects browser for new profiles", () => {
   expect(createModal).toContain('? <><option value="aliasmode">{t("AliasMode Chromium 159 (default)")}</option><option value="">{appMode.hostOs === "macos" ? t("CloakBrowser 145") : t("CloakBrowser 146")}</option></>');
   expect(createModal).toContain(': <><option value="">{appMode?.hostOs === "macos" ? t("CloakBrowser 145 (default)") : t("CloakBrowser 146 (default)")}</option><option value="aliasmode">{t("AliasMode Chromium 159")}</option></>}');
   expect(app).toContain('chromiumRuntime: "" as "" | "aliasmode"');
-  expect(app).toContain('...(form.engine === "chromium" && !appMode?.legacyRemote ? { chromiumRuntime: form.chromiumRuntime || "cloakbrowser" } : {}),');
+  expect(app).toContain('...(form.engine === "chromium" && !appMode?.legacyRemote ? { chromiumRuntime: appMode?.chromiumRuntime || form.chromiumRuntime || "cloakbrowser" } : {}),');
   // A CloakBrowser choice or profile shows the linkability note, in every bundled language.
   const note = "CloakBrowser profiles on one computer can be linked to each other. Use AliasMode Chromium or AliasMode Firefox for separate identities.";
   expect(app).toContain(`const CLOAKBROWSER_NOTE = "${note}";`);
@@ -729,7 +729,7 @@ test("the dashboard typeface is bundled, never fetched at runtime", () => {
 });
 
 test("New profile and Edit are instant dialogs; Scripts, Settings and Extensions are pages", () => {
-  expect(app).toContain('useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent">("profiles")');
+  expect(app).toContain('useState<keyof typeof PAGE_TITLES>("profiles")');
   expect(app).toContain("const [showCreate, setShowCreate] = useState(false);");
   expect(app).toContain('aria-labelledby="create-profile-title"');
   expect(app).toContain('aria-labelledby="edit-profile-title"');

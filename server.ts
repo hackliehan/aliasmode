@@ -74,7 +74,7 @@ async function captureFirefoxSession(store: ProfileStore, profileId: string, own
     parseCapturedSessionBundle(bundle);
     const current = store.getLaunch(profileId);
     if (isFirefoxLaunch(current) && current.firefoxOwner.generation === owner.generation) {
-      store.saveSessionBundle(profileId, bundle);
+      store.saveSessionBundle(profileId, bundle, current.startedAt);
     }
   } catch {
     // Preserve the last saved session when capture cannot be confirmed.
@@ -256,7 +256,7 @@ export async function handleRequest(
     const launch = store.getLaunch(userId);
     if (isFirefoxEngine(launch)) {
       if (isFirefoxLaunch(launch)) await captureFirefoxSession(store, userId, launch.firefoxOwner);
-    } else await launcher.captureLocalSession(userId);
+    } else await launcher.captureLocalSession(userId, true);
     return (await launcher.stop(userId, launch ?? undefined))
       ? ok()
       : fail(`browser teardown unconfirmed: ${userId}`);

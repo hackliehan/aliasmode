@@ -14,7 +14,6 @@ export interface FirefoxRuntimeBuild {
 
 export const FIREFOX_RUNTIME_VERSION = "159.0-beta.43";
 const FIREFOX_RUNTIME_RELEASE = `aliasmode-runtime-${FIREFOX_RUNTIME_VERSION}-r1`;
-const FIREFOX_RELEASE_BASE = `https://github.com/aliasmode/aliasmode-firefox/releases/download/${FIREFOX_RUNTIME_RELEASE}`;
 
 export const FIREFOX_RUNTIME_BUILDS: readonly FirefoxRuntimeBuild[] = [
   {
@@ -52,18 +51,18 @@ export function firefoxBuildForHost(
   return build;
 }
 
-export function firefoxReleaseArchiveUrl(build: FirefoxRuntimeBuild): string {
+export function firefoxReleaseArchiveUrl(build: FirefoxRuntimeBuild, version = FIREFOX_RUNTIME_VERSION, release = FIREFOX_RUNTIME_RELEASE): string {
   const name = build.platform === "linux" && build.arch === "x64"
-    ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-lin.x86_64.zip`
+    ? `aliasmode-${version}-lin.x86_64.zip`
     : build.platform === "darwin" && build.arch === "arm64"
-      ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-mac.arm64.zip`
+      ? `aliasmode-${version}-mac.arm64.zip`
       : build.platform === "darwin" && build.arch === "x64"
-        ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-mac.x86_64.zip`
+        ? `aliasmode-${version}-mac.x86_64.zip`
         : build.platform === "win32" && build.arch === "x64"
-          ? `aliasmode-${FIREFOX_RUNTIME_VERSION}-win.x86_64.zip`
+          ? `aliasmode-${version}-win.x86_64.zip`
           : "";
   if (!name) throw new Error(`No approved AliasMode Firefox release archive is available for ${build.platform} ${build.arch}`);
-  return `${FIREFOX_RELEASE_BASE}/${name}`;
+  return `https://github.com/aliasmode/aliasmode-firefox/releases/download/${release}/${name}`;
 }
 
 async function downloadFirefoxArchive(

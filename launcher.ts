@@ -31,11 +31,11 @@ import {
 import { lstat, readdir, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dlopen, ptr } from "bun:ffi";
-import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from "./types.ts";
+import type { CookieRecord, LaunchInfo, LaunchPersona, ObservedFingerprint, Profile, ProxySpec } from "./types.ts";
 import { cookiesForEngine } from "./parse.ts";
 import type { ProfileStore } from "./store.ts";
 import { lookupProxyExitLocation, profileGeolocation, type ExitLocation, type ProfileGeolocation } from "./geoip.ts";
-import { localeAfterProxyExit } from "./profile-locale.ts";
+import { localeAfterProxyExit, localeForCountry, localeForTimezone } from "./profile-locale.ts";
 import type { AutofillBridge } from "./autofill-bridge.ts";
 import { AUTOFILL_EXTENSION_REVISION, autofillExtensionDir } from "./autofill-extension.ts";
 import { isFirefoxAddonId } from "./extensions.ts";
@@ -45,12 +45,12 @@ import {
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
-import { startManagedProxyRelay } from "./managed-proxy-relay.ts";
+import { ProfileProxyRelays, type ProxyRelayStatus } from "./managed-proxy-relay.ts";
 import { type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { dpapiKeysReadable, localStateDpapiKey } from "./dpapi.ts";
-import { captureFingerprint, recordCapture } from "./fingerprint-capture.ts";
+import { captureFingerprint, recordCapture, updateFingerprintBaseline } from "./fingerprint-capture.ts";
 import { openChromiumPages } from "./cdp.ts";
 import type { FingerprintSample } from "./diagnose.ts";
 import { claimedScreenArea, watchWindowFit } from "./window-fit.ts";
@@ -68,6 +68,8 @@ import {
   type FirefoxFontPack,
 } from "./firefox-fonts.ts";
 import { renameWhenUnlocked, sha256FileCached, windowsSystemTool } from "./browser-install.ts";
+import { browserKernelCatalog, compareKernelBuilds, installedKernelPath, kernelFamily, type BrowserKernel, type BrowserKernelView } from "./browser-kernels.ts";
+import { runtimeDownloads } from "./runtime-download.ts";
 import {
   ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
   ALIASMODE_CHROMIUM_HOST_SCALE,
@@ -79,9 +81,12 @@ import {
   cloakBrowserExecutableSha256,
   ensureAliasmodeChromium,
   ensureCloakBrowser,
+  ensurePinnedRuntime,
   hostDisplayAvail,
   hostDisplayScale,
+  isInstallingRuntime,
   pruneBrowserRuntimes,
+  removePinnedRuntime,
   shareChromiumComponents,
   supportsChromium155Host,
 } from "./aliasmode-chromium.ts";
@@ -367,7 +372,7 @@ export type CookieSetter = (ws: string, cookies: CookieRecord[]) => Promise<void
  * the next start; the running browser and its identity checks keep the launched values.
  */
 export const LAUNCH_PERSONA_KEYS = [
-  "engine", "chromiumRuntime", "firefox", "hardware", "ua", "platformOs", "platform", "proxy", "proxyError",
+  "engine", "chromiumRuntime", "kernelBuildId", "firefox", "hardware", "ua", "platformOs", "platform", "proxy", "proxyError",
   "timezone", "locale", "screenWidth", "screenHeight", "displayScale", "fingerprintSeed", "extensions", "blockMedia",
 ] as const satisfies readonly (keyof LaunchPersona)[];
 
@@ -982,7 +987,27 @@ export class Launcher {
    * it Telegram's 3s checkpoint would launch a PowerShell CIM scan every tick.
    */
   private verifiedExternal = new Map<string, VerifiedExternalLaunch>();
-  private relays = new Map<string, ProxyRelay>(); // auth-injecting proxy relay per running authed-proxy profile
+  private relays = new ProfileProxyRelays((message) => this.log(message), (id) => this.stopsInFlight.has(id));
+
+  proxyRelayStatus(id: string): ProxyRelayStatus | undefined { return this.relays.status(id); }
+
+  private recordBaseline(profile: Profile, sha256: string, observed: ObservedFingerprint | null): void {
+    if (!this.localProxyLibrary) return;
+    try {
+      const baseline = updateFingerprintBaseline(profile, sha256, observed, this.store.getFingerprintBaseline(profile.id));
+      this.store.saveFingerprintBaseline(profile.id, baseline);
+      if (baseline.differences.length) {
+        this.log(`${profile.id}: fingerprint differs from baseline (${baseline.differences.map(({ field }) => field).join(", ")})`);
+      }
+    } catch (error) {
+      this.log(`${profile.id}: fingerprint baseline could not be stored: ${String(error)}`);
+    }
+  }
+
+  private async restoreKernelSwitchCookies(profile: Profile, ws: string, bundle: string): Promise<void> {
+    const cookies = parseCapturedSessionBundle(bundle).cookies.filter(cookieIsCurrent);
+    if (cookies.length) await this.ensureCookiesFn(ws, cookiesForEngine(cookies, profile.engine ?? "chromium"));
+  }
   /** Post-stop cache deletes still running, so a relaunch never races its own cache dirs. */
   private cacheClears = new Map<string, Promise<void>>();
   /** Proxied browser websocket generations verified by this manager process. */
@@ -1206,9 +1231,9 @@ export class Launcher {
     if (!this.runtimesPruned) {
       this.runtimesPruned = true;
       const inUse = this.store.listLaunches().flatMap((launch) => launch.binaryPath ? [launch.binaryPath] : []);
-      pruneBrowserRuntimes(this.chromiumRuntimeRoot, inUse, this.hostPlatform, this.hostArch);
+      pruneBrowserRuntimes(this.chromiumRuntimeRoot, inUse, this.hostPlatform, this.hostArch, this.kernelCatalog());
     }
-    const chromium = profiles.filter((profile) => (profile.engine ?? "chromium") === "chromium");
+    const chromium = profiles.filter((profile) => (profile.engine ?? "chromium") === "chromium" && !profile.kernelBuildId);
     if (chromium.some((profile) => !profile.chromiumRuntime) && this.downloadsCloakBrowser()) {
       this.prefetchRuntime("CloakBrowser", this.ensureDownloadedCloakBrowserFn);
     }
@@ -1254,8 +1279,122 @@ export class Launcher {
     return !!cloakBrowserExecutableSha256(this.hostPlatform, this.hostArch) && !this.binaryPath;
   }
 
+  private kernelCatalog(): BrowserKernel[] {
+    return browserKernelCatalog(this.hostPlatform, this.hostArch);
+  }
+
+  private requireKernel(id: unknown): BrowserKernel {
+    const kernel = this.kernelCatalog().find((candidate) => candidate.dir === id);
+    if (!kernel) throw new Error("Browser kernel is unavailable on this device");
+    return kernel;
+  }
+
+  private defaultKernel(profile: Profile): BrowserKernel | undefined {
+    return this.kernelCatalog().find((kernel) => kernel.default && kernel.runtime === kernelFamily(profile));
+  }
+
+  private suppliedKernel(kernel: BrowserKernel): string | undefined {
+    if (!kernel.default) return undefined;
+    // Signing the desktop bundle changes its executable checksum. The desktop
+    // descriptor already pins the exact Firefox it supplies.
+    if (kernel.runtime === "firefox" && /^[a-f0-9]{64}$/.test(this.expectedFirefoxBinarySha256) &&
+      this.firefoxBinaryPath && existsSync(this.firefoxBinaryPath)) return this.firefoxBinaryPath;
+    if (kernel.runtime === "cloakbrowser" && this.expectedBinarySha256 === kernel.executableSha256 &&
+      this.binaryPath && existsSync(this.binaryPath)) return this.binaryPath;
+  }
+
+  private kernelInUse(kernel: BrowserKernel): boolean {
+    if (this.store.kernelReferenced(kernel.dir, kernel.runtime, kernel.default)) return true;
+    const executable = installedKernelPath(this.chromiumRuntimeRoot, kernel);
+    if (!executable) return false;
+    const canonical = realpathSync(executable);
+    return this.store.listLaunches().some((launch) => launch.binaryPath === canonical || launch.binaryPath === executable);
+  }
+
+  browserKernels(): BrowserKernelView[] {
+    const downloads = runtimeDownloads();
+    return this.kernelCatalog().map((kernel) => {
+      const download = downloads.find(({ buildId }) => buildId === kernel.dir);
+      const downloading = isInstallingRuntime(kernel, this.chromiumRuntimeRoot);
+      const installed = !!installedKernelPath(this.chromiumRuntimeRoot, kernel);
+      const inUse = this.kernelInUse(kernel);
+      return {
+        id: kernel.dir, family: kernel.runtime, label: kernel.label, version: kernel.version, default: kernel.default,
+        ...(kernel.revision ? { revision: kernel.revision } : {}),
+        ...(kernel.notice ? { notice: kernel.notice } : {}),
+        state: downloading ? "downloading" : installed ? "installed" : this.suppliedKernel(kernel) ? "bundled" : "available",
+        canDelete: installed && !downloading && !inUse,
+        inUse, ...(download ? { download } : {}),
+      };
+    });
+  }
+
+  async installBrowserKernel(id: unknown): Promise<void> {
+    const kernel = this.requireKernel(id);
+    if (!this.suppliedKernel(kernel)) await ensurePinnedRuntime(kernel, this.chromiumRuntimeRoot, {}, this.hostPlatform);
+  }
+
+  deleteBrowserKernel(id: unknown): void {
+    const kernel = this.requireKernel(id);
+    if (this.kernelInUse(kernel)) throw new Error("The browser kernel is in use by a profile");
+    removePinnedRuntime(kernel, this.chromiumRuntimeRoot);
+  }
+
+  selectBrowserKernel(profile: Profile, id: unknown): void {
+    if ((id === "" || id === null) && !profile.kernelBuildId) return;
+    if (id === profile.kernelBuildId) return;
+    if (this.startsInFlight.has(profile.id) || this.stopsInFlight.has(profile.id) || this.procs.has(profile.id)
+      || this.proxyIdentityResets.has(profile.id) || this.store.getLaunch(profile.id)) {
+      throw new Error("Close the profile before changing its browser kernel");
+    }
+    const kernel = id === "" || id === null ? this.defaultKernel(profile) : this.requireKernel(id);
+    if (!kernel || kernel.runtime !== kernelFamily(profile)) throw new Error("Choose a version of the profile's browser kernel");
+    this.assertKernelDataCompatible(profile, kernel);
+    profile.kernelBuildId = id === "" || id === null ? "" : kernel.dir;
+  }
+
+  private firefoxKernelPersona(profile: Profile): Profile {
+    if (!profile.kernelBuildId || !profile.firefox) return profile;
+    const version = this.requireKernel(profile.kernelBuildId).version;
+    if (version === FIREFOX_RUNTIME_VERSION) return profile;
+    const major = Number.parseInt(version, 10);
+    const update = (ua: string) => ua.replace(/\brv:\d+\.\d+/, `rv:${major}.0`).replace(/\bFirefox\/\d+\.\d+/, `Firefox/${major}.0`);
+    const config = { ...profile.firefox.config };
+    for (const key of ["navigator.userAgent", "headers.User-Agent"]) {
+      if (typeof config[key] === "string") config[key] = update(config[key]);
+    }
+    return { ...profile, ua: update(profile.ua), firefox: { ...profile.firefox, runtimeVersion: version, config } };
+  }
+
+  private assertKernelDataCompatible(profile: Profile, kernel: BrowserKernel): void {
+    const major = Number.parseInt(kernel.version, 10);
+    const recordedMajor = this.store.kernelMajor(profile.id);
+    const onDisk = recordedMajor > 0 || existsSync(this.userDataDir(profile.id));
+    if (!onDisk) return;
+    const knownBuild = this.store.kernelBuildFloor(profile.id) ?? profile.kernelBuildId;
+    const previous = this.kernelCatalog().find((build) => build.dir === knownBuild && build.runtime === kernel.runtime)
+      ?? this.defaultKernel(profile);
+    const floor = recordedMajor || Number.parseInt(previous?.version ?? "0", 10);
+    if (major < floor || (previous && major === floor && Number.parseInt(previous.version, 10) === floor
+      && compareKernelBuilds(kernel, previous) < 0)) {
+      throw new Error("This profile has already used a newer browser kernel");
+    }
+  }
+
+  private profileKernel(profile: Profile): BrowserKernel | undefined {
+    if (!this.localProxyLibrary) return;
+    const kernel = profile.kernelBuildId ? this.requireKernel(profile.kernelBuildId) : this.defaultKernel(profile);
+    if (kernel) this.assertKernelDataCompatible(profile, kernel);
+    return kernel;
+  }
+
   /** Validate the deployment pin without reading the configured binary. */
-  private approvedBinarySha256(engine: BinaryKind = "chromium"): string {
+  private approvedBinarySha256(engine: BinaryKind = "chromium", kernelBuildId?: string): string {
+    if (kernelBuildId) {
+      const kernel = this.requireKernel(kernelBuildId);
+      if (kernel.runtime === "firefox" && this.suppliedKernel(kernel)) return this.expectedFirefoxBinarySha256;
+      return kernel.executableSha256;
+    }
     if (engine === "aliasmode") return ALIASMODE_CHROMIUM_EXECUTABLE_SHA256;
     if (engine === "chromium" && this.downloadsCloakBrowser()) {
       return cloakBrowserExecutableSha256(this.hostPlatform, this.hostArch)!;
@@ -1271,10 +1410,13 @@ export class Launcher {
   }
 
   /** Hash and canonicalize the exact executable before every fresh generation. */
-  private async verifyConfiguredBinary(forceHash = false, engine: BinaryKind = "chromium"): Promise<{ path: string; sha256: string }> {
-    const expected = this.approvedBinarySha256(engine);
+  private async verifyConfiguredBinary(forceHash = false, engine: BinaryKind = "chromium", kernelBuildId?: string): Promise<{ path: string; sha256: string }> {
+    const expected = this.approvedBinarySha256(engine, kernelBuildId);
     let binaryPath = engine === "firefox" ? this.firefoxBinaryPath : this.binaryPath;
-    if (engine === "aliasmode") {
+    if (kernelBuildId) {
+      const kernel = this.requireKernel(kernelBuildId);
+      binaryPath = this.suppliedKernel(kernel) ?? await ensurePinnedRuntime(kernel, this.chromiumRuntimeRoot, {}, this.hostPlatform);
+    } else if (engine === "aliasmode") {
       try {
         binaryPath = await this.ensureAliasmodeChromiumFn(this.chromiumRuntimeRoot);
       } catch (error) {
@@ -1437,6 +1579,9 @@ export class Launcher {
   }
 
   private assertHostCompatibility(profile: Profile): void {
+    if (profile.kernelBuildId && this.requireKernel(profile.kernelBuildId).runtime !== kernelFamily(profile)) {
+      throw new Error("Browser kernel family differs from the profile");
+    }
     if (profile.engine === "firefox") {
       if (!profile.firefox || profile.firefox.version !== 1 || profile.firefox.runtimeVersion !== FIREFOX_RUNTIME_VERSION) {
         throw new BrowserLaunchError("preflight", "firefox_configuration");
@@ -1973,7 +2118,7 @@ export class Launcher {
       }
       this.assertHostCompatibility(checked);
       if (profile.engine === "firefox" && chromeArgs.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
-      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(checked), checked.kernelBuildId);
     } catch (error) {
       return await this.rejectUnsafeExistingLaunch(profileId, "host/persona verification", error);
     }
@@ -2172,7 +2317,7 @@ export class Launcher {
     // timezone stays, and so does one the user typed. The language follows only while it is still the
     // default of the saved timezone. The exit IP is WebRTC's public address below.
     // Chromium's binary check (a download, or a full hash on the first open) runs during the lookup.
-    const earlyBinary = profile.engine === "firefox" ? undefined : this.verifyConfiguredBinary(false, binaryKind(profile));
+    const earlyBinary = profile.engine === "firefox" ? undefined : this.verifyConfiguredBinary(false, binaryKind(profile), profile.kernelBuildId);
     earlyBinary?.catch(() => {});
     const proxy = profile.proxy;
     const lookupExit = () => proxy && this.lookupExitLocationFn ? this.lookupExitLocationFn(proxy).catch(() => null) : Promise.resolve(null);
@@ -2183,14 +2328,19 @@ export class Launcher {
     // never shows, and a timezone that is still this computer's would show next to the proxy's IP.
     // A slow lookup gets more time through the proxy; a failed one is asked again after a minute.
     if ((needsExitIp && !exit?.ip) || (needsExitTimezone && !exit?.timezone)) exit = await lookupExit();
-    if (exit?.timezone && exit.timezone !== profile.timezone && !profile.timezoneManual) {
+    const boundProxy = this.localProxyLibrary && !!this.store.profileLibraryProxy(profileId);
+    const timezone = exit?.timezone && !profile.timezoneManual ? exit.timezone : profile.timezone;
+    const locale = exit?.timezone && boundProxy && !profile.localeManual
+      ? localeForCountry(exit.country) ?? localeForTimezone(exit.timezone)
+      : exit?.timezone && timezone !== profile.timezone ? localeAfterProxyExit(profile, exit) : profile.locale;
+    if (timezone !== profile.timezone || locale !== profile.locale) {
       const unchanged = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup");
-      const updated = { ...unchanged, timezone: exit.timezone, locale: localeAfterProxyExit(unchanged, exit) };
+      const updated = { ...unchanged, timezone, locale };
       syncFirefoxTimezone(updated);
       this.store.upsertProfile(updated);
       profile = this.store.getProfile(profileId)!;
       profileSnapshot = JSON.stringify(profile);
-      this.log(`profile ${profileId} timezone set to ${exit.timezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
+      this.log(`profile ${profileId}: region updated from its proxy exit (${profile.timezone}, ${profile.locale})`);
     }
     // Still no answer: the browser opens, and the user is told.
     if (needsExitTimezone && !exit?.timezone) this.startWarnings.set(profileId, PROXY_TIMEZONE_WARNING);
@@ -2209,7 +2359,7 @@ export class Launcher {
     // been canonicalized and matched byte-for-byte against the deployment pin.
     let verifiedBinary: { path: string; sha256: string };
     try {
-      verifiedBinary = await (earlyBinary ?? this.verifyConfiguredBinary(false, binaryKind(profile)));
+      verifiedBinary = await (earlyBinary ?? this.verifyConfiguredBinary(false, binaryKind(profile), profile.kernelBuildId));
     } catch (error) {
       if (error instanceof BrowserLaunchError) throw error;
       throw new BrowserLaunchError("binary_verification");
@@ -2220,6 +2370,7 @@ export class Launcher {
     const existingUserDataDir = existsSync(userDataDir);
     let personaDigest = this.launchPersonaDigest(profile, verifiedBinary.sha256, headless);
     let persona = launchPersona(profile);
+    const kernel = this.profileKernel(profile);
     mkdirSync(userDataDir, { recursive: true });
 
     // A directory that did not exist before this launch cannot have a foreign
@@ -2298,7 +2449,9 @@ export class Launcher {
         const p = profile.proxy!;
         let relay: ProxyRelay;
         try {
-          relay = await startManagedProxyRelay(
+          this.closeRelay(profileId);
+          relay = await this.relays.start(
+            profileId,
             {
               type: p.type,
               host: p.host,
@@ -2306,16 +2459,10 @@ export class Launcher {
               user: p.user,
               pass: p.pass,
             },
-            {},
           );
         } catch {
           throw new BrowserLaunchError("relay_setup");
         }
-        // Defensive cleanup for a stale in-memory relay whose launch row was
-        // removed before this fresh start. Never overwrite the only reference to
-        // a listening server/socket set.
-        this.closeRelay(profileId);
-        this.relays.set(profileId, relay);
         relayPort = relay.port;
         this.log(`proxy relay ready for ${profileId}`);
         profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy relay startup");
@@ -2333,7 +2480,7 @@ export class Launcher {
       // replacement cannot inherit the approval measured at launch start.
       let spawnVerifiedBinary: { path: string; sha256: string };
       try {
-        spawnVerifiedBinary = await this.verifyConfiguredBinary(true, binaryKind(profile));
+        spawnVerifiedBinary = await this.verifyConfiguredBinary(true, binaryKind(profile), profile.kernelBuildId);
       } catch {
         throw new BrowserLaunchError("binary_verification");
       }
@@ -2365,6 +2512,7 @@ export class Launcher {
         headless,
         searchBootstrapRevision,
       };
+      if (kernel) this.store.markKernelMajor(profileId, Number.parseInt(kernel.version, 10), kernel.dir);
       this.store.recordLaunch(provisionalLaunch);
       this.autofill?.install(provisionalLaunch);
       spawnAttempted = true;
@@ -2480,6 +2628,7 @@ export class Launcher {
       // cookies for every site without replacing cookies already in the browser.
       // Cookie-only import remains best-effort; a failure must not fail the launch.
       profile = this.requireUnchangedProfile(profileId, profileSnapshot, "session injection");
+      const kernelSession = this.store.getKernelSwitchSession(profileId);
       if (pendingSession) {
         const home = platformHomeUrl(profile.platform, telegramHomeClient(pendingSession));
         const urls = (opts.autoNavigate ?? true)
@@ -2493,6 +2642,8 @@ export class Launcher {
           this.log(`${profileId}: session restored, but startup navigation failed; open the site manually`);
         }
         this.requireUnchangedProfile(profileId, profileSnapshot, "session restore");
+      } else if (kernelSession) {
+        await this.restoreKernelSwitchCookies(profile, ws, kernelSession);
       }
       // Before the platform page opens, so it loads with them. Set over the restored session.
       await this.applyPendingCookies(profileId, ws);
@@ -2593,8 +2744,10 @@ export class Launcher {
         rootStartTime: proc.rootStartTime,
       };
       this.store.recordLaunch(info);
+      this.recordBaseline(profile, verifiedBinary.sha256, capturedFingerprint ? profile.fpObserved ?? null : null);
       this.markIdentityCertified(profileId);
       if (pendingSession) this.store.markSessionRestored(profileId, pendingSession);
+      if (kernelSession) this.store.markKernelSwitchRestored(profileId, kernelSession);
       // A page sees the real window against the profile's screen, so a window maximized on a
       // larger display would be bigger than that screen. Keep the window no larger than it.
       if (profile.chromiumRuntime && !headless && this.watchWindowFitFn) {
@@ -2702,7 +2855,7 @@ export class Launcher {
     let snapshot = JSON.stringify(profile);
     const webRtcIp = this.webRtcExitIp(profile, exit);
     let binary: { path: string; sha256: string };
-    try { binary = await this.verifyConfiguredBinary(true, "firefox"); }
+    try { binary = await this.verifyConfiguredBinary(true, "firefox", profile.kernelBuildId); }
     catch { throw new BrowserLaunchError("binary_verification"); }
     await this.cacheClears.get(profileId);
     // A profile of another OS never opens without that OS's fonts: it would show this
@@ -2732,6 +2885,7 @@ export class Launcher {
         throw new BrowserLaunchError("profile_directory");
       }
     }
+    const kernel = this.profileKernel(profile);
     mkdirSync(userDataDir, { recursive: true });
     const nativeRestoreRequested = !pendingSession && opts.restoreLastSession !== false;
     const closedTabs = nativeRestoreRequested ? this.closedFirefoxTabs(profileId) : undefined;
@@ -2759,15 +2913,15 @@ export class Launcher {
     try {
       if (needsProxyRelay(profile, this.localProxyLibrary)) {
         const proxy = profile.proxy!;
-        const relay = await startManagedProxyRelay({
+        this.closeRelay(profileId);
+        const relay = await this.relays.start(profileId, {
           type: proxy.type,
           host: proxy.host, port: Number(proxy.port), user: proxy.user, pass: proxy.pass,
-        }, {});
-        this.closeRelay(profileId);
-        this.relays.set(profileId, relay);
+        });
         launch.relayPort = relay.port;
       }
       this.requireUnchangedProfile(profileId, snapshot, "Firefox spawn");
+      if (kernel) this.store.markKernelMajor(profileId, Number.parseInt(kernel.version, 10), kernel.dir);
       this.store.recordLaunch(launch);
       reserved = true;
       this.liveReserved.add(port);
@@ -2782,7 +2936,7 @@ export class Launcher {
       const running = await this.firefoxRuntime.start({
         profileId, executablePath: binary.path, executableSha256: binary.sha256,
         userDataDir, proxy, headless,
-        config: firefoxLaunchConfig(profile, windowLabel, fontsDir, webRtcIp, intelMac, hostAvail, undefined, this.exitGeolocation(profile, exit),
+        config: firefoxLaunchConfig(this.firefoxKernelPersona(profile), windowLabel, fontsDir, webRtcIp, intelMac, hostAvail, undefined, this.exitGeolocation(profile, exit),
           this.closedLoopbackPorts(launch.relayPort), hostPersonaOs(this.hostPlatform)),
         prefs: {
           ...firefoxStartupPrefs(profile, this.hostPlatform, this.hostArch),
@@ -2841,7 +2995,11 @@ export class Launcher {
           this.log(`${profileId}: session cookies from the last Firefox session could not be restored`);
         });
       }
-      if (!pendingSession) await this.applyPendingCookies(profileId, launch.ws);
+      const kernelSession = this.store.getKernelSwitchSession(profileId);
+      if (!pendingSession) {
+        if (kernelSession) await this.restoreKernelSwitchCookies(profile, launch.ws, kernelSession);
+        await this.applyPendingCookies(profileId, launch.ws);
+      }
       if (!nativeSessionRestored && closedTabs !== undefined) {
         // A saved tab that loads slowly, fails, or is already in use must not close the browser the user sees.
         await this.navigate(launch.ws, closedTabs, true).catch((error) => {
@@ -2873,8 +3031,10 @@ export class Launcher {
         }
       }
       this.requireUnchangedProfile(profileId, snapshot, "Firefox launch commit");
+      this.recordBaseline(profile, binary.sha256, captured ? profile.fpObserved ?? null : null);
       this.markIdentityCertified(profileId);
       if (pendingSession) this.store.markSessionRestored(profileId, pendingSession);
+      if (kernelSession) this.store.markKernelSwitchRestored(profileId, kernelSession);
       return { ws: launch.ws, port, nativeSessionRestored, ...(nativeSessionLoaded ? { nativeSessionLoaded: true } : {}) };
     } catch (error) {
       if (reserved) {
@@ -3519,13 +3679,7 @@ export class Launcher {
   }
 
   private closeRelay(profileId: string): void {
-    const relay = this.relays.get(profileId);
-    if (relay) {
-      try {
-        relay.close();
-      } catch {}
-      this.relays.delete(profileId);
-    }
+    try { this.relays.close(profileId); } catch {}
   }
 
   /**
@@ -3543,9 +3697,13 @@ export class Launcher {
     if (!launch.relayPort) {
       throw new Error(`proxied survivor ${profile.id} predates the required relay; close it and reopen with the current manager`);
     }
-    let relay: ProxyRelay;
+    const sameGeneration = () => {
+      const current = this.store.getLaunch(profile.id);
+      return current?.debugPort === launch.debugPort && current.startedAt === launch.startedAt;
+    };
     try {
-      relay = await startManagedProxyRelay(
+      await this.relays.start(
+        profile.id,
         {
           type: profile.proxy!.type,
           host: profile.proxy!.host,
@@ -3553,20 +3711,12 @@ export class Launcher {
           user: profile.proxy!.user,
           pass: profile.proxy!.pass,
         },
-        { port: launch.relayPort },
+        launch.relayPort,
+        sameGeneration,
       );
     } catch {
       throw new BrowserLaunchError("relay_setup");
     }
-    const current = this.store.getLaunch(profile.id);
-    const sameGeneration = current?.debugPort === launch.debugPort
-      && current.startedAt === launch.startedAt;
-    if (!sameGeneration || this.relays.has(profile.id)) {
-      relay.close();
-      if (!sameGeneration) throw new Error(`launch generation changed while restoring proxy relay for ${profile.id}`);
-      return false;
-    }
-    this.relays.set(profile.id, relay);
     this.log(`reattached proxy relay for ${profile.id}`);
     return true;
   }
@@ -3857,7 +4007,7 @@ export class Launcher {
   }
 
   /** Best-effort Local export/managed-close snapshot. Never opens a browser. */
-  async captureLocalSession(profileId: string): Promise<boolean> {
+  async captureLocalSession(profileId: string, forClose = false): Promise<boolean> {
     const launch = this.store.getLaunch(profileId);
     if (!launch) return false;
     const unchanged = () => this.launchGenerationMatches(profileId, launch)
@@ -3873,7 +4023,7 @@ export class Launcher {
       const captured = parseCapturedSessionBundle(bundle);
       if (captured.tabs === undefined) bundle = JSON.stringify({ ...captured, tabs: this.closedFirefoxTabs(profileId, launch) ?? bundleTabUrls(previous) });
       if (!unchanged() || !await this.active(profileId) || !unchanged()) return false;
-      this.store.saveSessionBundle(profileId, bundle);
+      this.store.saveSessionBundle(profileId, bundle, forClose ? launch.startedAt : undefined);
       return true;
     } catch {
       this.log(`${profileId}: session snapshot unavailable; keeping the last saved state`);
@@ -3964,8 +4114,9 @@ export class Launcher {
     let profile = this.store.getProfile(profileId);
     if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
     const snapshot = JSON.stringify(profile);
-    this.assertHostCompatibility(launchedProfile(profile, this.store.getLaunch(profileId)));
-    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+    const checked = launchedProfile(profile, this.store.getLaunch(profileId));
+    this.assertHostCompatibility(checked);
+    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(checked), checked.kernelBuildId);
     if (!(await this.active(profileId))) throw new Error(`cannot verify survivor ${profileId}: browser identity/CDP is unavailable`);
 
     const launch = this.store.getLaunch(profileId);
@@ -4012,8 +4163,9 @@ export class Launcher {
       const profile = this.store.getProfile(profileId);
       if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
       const launch = this.store.getLaunch(profileId);
-      this.assertHostCompatibility(launchedProfile(profile, launch));
-      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      const checked = launchedProfile(profile, launch);
+      this.assertHostCompatibility(checked);
+      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(checked), checked.kernelBuildId);
       if (!launch || `${launch.debugPort}:${launch.startedAt}` !== generation) return null;
       this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
       if (

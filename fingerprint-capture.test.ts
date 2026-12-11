@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { captureFingerprint, recordCapture } from "./fingerprint-capture.ts";
+import { captureFingerprint, recordCapture, updateFingerprintBaseline } from "./fingerprint-capture.ts";
 import { ProfileStore } from "./store.ts";
 import { parseExport, serializeAdsTxt } from "./parse.ts";
 import type { FingerprintVerdict, ObservedFingerprint, Profile } from "./types.ts";
@@ -11,6 +11,22 @@ function profile(overrides: Partial<Profile> = {}): Profile {
     fingerprintSeed: 1, cookies: [], seeded: false, ...overrides,
   };
 }
+
+test("A changed exit rebases automatic region fields and missing samples preserve the baseline", () => {
+  const tokyo = profile({ timezone: "Asia/Tokyo", locale: "ja-JP", localeManual: true });
+  const first = updateFingerprintBaseline(tokyo, "kernel", {
+    timezone: "Asia/Tokyo", languages: "ja", canvas: "original", audio: "audio",
+  });
+  const moved = updateFingerprintBaseline({ ...tokyo, timezone: "America/Los_Angeles" }, "kernel", {
+    timezone: "America/Los_Angeles", languages: "en-US", canvas: "changed",
+  }, first);
+  expect(moved.timezone).toEqual({ mode: "auto", value: "America/Los_Angeles" });
+  expect(moved.languages).toEqual({ mode: "manual", value: "ja-JP" });
+  expect(moved.differences.map(({ field }) => field)).toEqual(["canvas", "languages"]);
+  expect(moved.expected.audio).toBe("audio");
+  expect(moved.unavailable).toContain("audio");
+  expect(updateFingerprintBaseline(tokyo, "other-kernel", { canvas: "changed" }, moved).differences).toEqual([]);
+});
 
 test("capture entrypoint runs over raw CDP in its own tab only and persists exportable observations", async () => {
   const store = new ProfileStore(":memory:");

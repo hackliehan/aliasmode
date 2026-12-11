@@ -17,6 +17,52 @@ import type { FingerprintVerdict, ObservedFingerprint, Profile } from "./types.t
 
 const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
 
+const BASELINE_FIELDS = [
+  "ua", "platform", "hardwareConcurrency", "screen", "webglVendor", "webglRenderer", "canvas", "audio",
+  "timezone", "languages",
+] as const;
+
+export interface FingerprintBaseline {
+  key: string;
+  expected: ObservedFingerprint;
+  timezone: { mode: "manual" | "auto"; value: string };
+  languages: { mode: "manual" | "auto"; value: string };
+  differences: Array<{ field: typeof BASELINE_FIELDS[number]; expected: string; actual: string }>;
+  unavailable: Array<typeof BASELINE_FIELDS[number]>;
+}
+
+export function updateFingerprintBaseline(
+  profile: Profile, executableSha256: string, observed: ObservedFingerprint | null, previous?: FingerprintBaseline,
+): FingerprintBaseline {
+  const key = JSON.stringify([
+    profile.engine ?? "chromium", executableSha256, profile.fingerprintSeed, profile.ua, profile.platformOs,
+    profile.screenWidth, profile.screenHeight, profile.hardware?.cores, profile.identity,
+  ]);
+  const region = {
+    timezone: { mode: profile.timezoneManual ? "manual" : "auto", value: profile.timezone },
+    languages: { mode: profile.localeManual ? "manual" : "auto", value: profile.locale ?? "" },
+  } as const;
+  const baseline = previous?.key === key ? previous : undefined;
+  const expected = { ...baseline?.expected };
+  const differences: FingerprintBaseline["differences"] = [];
+  const unavailable: FingerprintBaseline["unavailable"] = [];
+  for (const field of BASELINE_FIELDS) {
+    const actual = observed?.[field];
+    const old = expected[field];
+    const regionChanged = (field === "timezone" || field === "languages") && baseline
+      && (region[field].value !== baseline[field].value || region[field].mode !== baseline[field].mode);
+    if (actual === undefined || actual === "") {
+      unavailable.push(field);
+      if (regionChanged) delete expected[field];
+    } else if (old === undefined || regionChanged) {
+      Object.assign(expected, { [field]: actual });
+    } else if (old !== actual) {
+      differences.push({ field, expected: String(old), actual: String(actual) });
+    }
+  }
+  return { key, expected, ...region, differences, unavailable };
+}
+
 /** Read the live fingerprint over CDP from an isolated secure page. */
 export async function captureFingerprint(
   ws: string,

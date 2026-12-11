@@ -113,10 +113,10 @@ export const ALIASMODE_CHROMIUM_WEBRTC_IP = WINDOWS_BUILD.webRtcIp;
 export const ALIASMODE_CHROMIUM_KEEP_ALIVE = WINDOWS_BUILD.keepAlive;
 
 /** One downloadable, hash-pinned browser runtime under the runtimes root. */
-interface PinnedRuntime {
+export interface PinnedRuntime {
   label: string;
   /** The profiles that wait for it, as the dashboard matches a download to its rows. */
-  runtime: "aliasmode" | "cloakbrowser";
+  runtime: "aliasmode" | "cloakbrowser" | "firefox";
   dir: string;
   url: string;
   archiveSha256: string;
@@ -128,7 +128,7 @@ interface PinnedRuntime {
   executableSha256: string;
 }
 
-function chromium155(platform: NodeJS.Platform, arch: string): PinnedRuntime {
+export function currentAliasModeChromium(platform: NodeJS.Platform, arch: string): PinnedRuntime {
   const build = chromiumBuild(platform, arch);
   return {
     label: `AliasMode Chromium ${OWN_VERSION.split(".")[0]}`,
@@ -193,7 +193,7 @@ const CLOAKBROWSER_WINDOWS: PinnedRuntime = {
 };
 
 /** The CloakBrowser build that the app downloads on this computer; none where CloakBrowser does not run. */
-function cloakBrowser(platform: NodeJS.Platform, arch: string): PinnedRuntime | undefined {
+export function cloakBrowser(platform: NodeJS.Platform, arch: string): PinnedRuntime | undefined {
   if (platform === "darwin" && arch === "arm64") return CLOAKBROWSER_MACOS;
   if (platform === "darwin" && arch === "x64") return CLOAKBROWSER_MACOS_X64;
   if (platform === "linux" && arch === "x64") return CLOAKBROWSER_LINUX;
@@ -415,7 +415,9 @@ export function aliasmodeChromiumArchive(platform: NodeJS.Platform, arch: string
 function extractCommand(url: string, file: string, directory: string, platform: NodeJS.Platform): string[] {
   if (url.endsWith(".tar.gz")) return ["tar", "-xzf", file, "-C", directory];
   if (url.endsWith(".tar.zst")) return ["tar", "--zstd", "-xf", file, "-C", directory];
-  return platform === "darwin" ? ["ditto", "-x", "-k", file, directory] : [windowsSystemTool("tar.exe"), "-xf", file, "-C", directory];
+  if (platform === "darwin") return ["ditto", "-x", "-k", file, directory];
+  return platform === "win32" ? [windowsSystemTool("tar.exe"), "-xf", file, "-C", directory]
+    : ["unzip", "-q", file, "-d", directory];
 }
 
 /** The download in progress keeps this name across attempts and app runs, so it can continue. */
@@ -467,7 +469,7 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
     partial,
     deps.download ?? ((url, output) => curlDownload(url, output, platform)),
     deps.sleep ?? Bun.sleep,
-  ));
+  ), spec.dir);
   if (await hashFile(partial) !== spec.archiveSha256) {
     rmSync(partial, { force: true });
     throw new Error(`${spec.label} archive did not match its pinned SHA-256`);
@@ -495,7 +497,7 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
 const installing = new Map<string, Promise<string>>();
 
 /** Install a pinned runtime once at a time and return its executable. */
-function ensure(spec: PinnedRuntime, root: string, deps: AliasmodeChromiumDeps, platform: NodeJS.Platform): Promise<string> {
+export function ensurePinnedRuntime(spec: PinnedRuntime, root: string, deps: AliasmodeChromiumDeps, platform: NodeJS.Platform): Promise<string> {
   const key = `${root}\0${spec.dir}`;
   let pending = installing.get(key);
   if (!pending) {
@@ -507,14 +509,24 @@ function ensure(spec: PinnedRuntime, root: string, deps: AliasmodeChromiumDeps, 
 
 /** Install the pinned Chromium 155 runtime and return its executable. */
 export function ensureAliasmodeChromium(root: string, deps: AliasmodeChromiumDeps = {}, platform = process.platform, arch: string = process.arch): Promise<string> {
-  return ensure(chromium155(platform, arch), root, deps, platform);
+  return ensurePinnedRuntime(currentAliasModeChromium(platform, arch), root, deps, platform);
 }
 
 /** Install the pinned CloakBrowser build of this computer and return its executable. */
 export function ensureCloakBrowser(root: string, platform = process.platform, arch: string = process.arch, deps: AliasmodeChromiumDeps = {}): Promise<string> {
   const spec = cloakBrowser(platform, arch);
   if (!spec) return Promise.reject(new Error(`CloakBrowser does not run on ${platform} ${arch}`));
-  return ensure(spec, root, deps, platform);
+  return ensurePinnedRuntime(spec, root, deps, platform);
+}
+
+export function isInstallingRuntime(spec: PinnedRuntime, root: string): boolean {
+  return installing.has(`${root}\0${spec.dir}`);
+}
+
+export function removePinnedRuntime(spec: PinnedRuntime, root: string): void {
+  if (isInstallingRuntime(spec, root)) throw new Error("The browser kernel is downloading");
+  rmSync(join(root, spec.dir), { recursive: true, force: true });
+  rmSync(join(root, partialName(spec)), { force: true });
 }
 
 function within(directory: string, path: string): boolean {
@@ -527,7 +539,9 @@ function within(directory: string, path: string): boolean {
  * partial downloads. A runtime that holds one of `inUse` (a live browser's executable) stays
  * until a later start. Other folders under the runtimes root are left alone.
  */
-export function pruneBrowserRuntimes(root: string, inUse: readonly string[], platform = process.platform, arch: string = process.arch): void {
+export function pruneBrowserRuntimes(
+  root: string, inUse: readonly string[], platform = process.platform, arch: string = process.arch, managed: readonly PinnedRuntime[] = [],
+): void {
   let entries: string[];
   let real: string;
   try {
@@ -536,14 +550,14 @@ export function pruneBrowserRuntimes(root: string, inUse: readonly string[], pla
   } catch {
     return;
   }
-  const pins = [chromium155(platform, arch), ...(cloakBrowser(platform, arch) ? [cloakBrowser(platform, arch)!] : [])];
+  const pins = [currentAliasModeChromium(platform, arch), ...managed, ...(cloakBrowser(platform, arch) ? [cloakBrowser(platform, arch)!] : [])];
   const keep = new Set(pins.flatMap((spec) => [spec.dir, partialName(spec)]));
   for (const entry of entries) {
     if (!/^\.?(chromium|cloakbrowser)-/.test(entry) || keep.has(entry)) continue;
     // An install running now owns its temporary folder; the next install removes stale ones.
     if (pins.some((spec) => entry.startsWith(`.${spec.dir}-`))) continue;
     const path = join(real, entry);
-    if (inUse.some((executable) => within(path, executable))) continue;
+    if (inUse.some((executable) => within(path, executable) || within(join(root, entry), executable))) continue;
     try { rmSync(path, { recursive: true, force: true }); } catch {}
   }
 }

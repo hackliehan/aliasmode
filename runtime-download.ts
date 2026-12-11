@@ -106,6 +106,7 @@ export interface RuntimeDownload {
   runtime: "aliasmode" | "cloakbrowser" | "firefox";
   receivedBytes: number;
   totalBytes: number;
+  buildId?: string;
 }
 
 const activeDownloads = new Map<string, Omit<RuntimeDownload, "receivedBytes">>();
@@ -119,8 +120,9 @@ export async function trackRuntimeDownload<T>(
   partial: string,
   totalBytes: number,
   download: () => Promise<T>,
+  buildId?: string,
 ): Promise<T> {
-  activeDownloads.set(partial, { runtime, totalBytes });
+  activeDownloads.set(partial, { runtime, totalBytes, ...(buildId ? { buildId } : {}) });
   try {
     return await download();
   } finally {
@@ -130,9 +132,8 @@ export async function trackRuntimeDownload<T>(
 
 /** The browser runtime downloads in progress now. */
 export function runtimeDownloads(): RuntimeDownload[] {
-  return [...activeDownloads].map(([partial, { runtime, totalBytes }]) => ({
-    runtime,
-    receivedBytes: Math.min(statSync(partial, { throwIfNoEntry: false })?.size ?? 0, totalBytes),
-    totalBytes,
+  return [...activeDownloads].map(([partial, download]) => ({
+    ...download,
+    receivedBytes: Math.min(statSync(partial, { throwIfNoEntry: false })?.size ?? 0, download.totalBytes),
   }));
 }

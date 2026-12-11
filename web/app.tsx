@@ -10,6 +10,7 @@ import { AgentHost } from "./agent.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage } from "./proxies.tsx";
 import { previewProxyFingerprint, ProxyLibraryPage, ProxyLibraryPicker } from "./proxy-library.tsx";
+import { BrowserKernelPicker, BrowserKernelsPage } from "./browser-kernels.tsx";
 import type { LibraryProxyView } from "../proxy-library-types.ts";
 import { ServicesPage } from "./services.tsx";
 import { CartIcon, ProxyProviderOffer, ProxyStoreContext, proxyOfferUrl, type ProxySrc } from "./proxy-offer.tsx";
@@ -169,7 +170,7 @@ const REFRESH_MS = 3000;
 const PROFILE_PAGE_SIZE = 50;
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent", string> = {
+const PAGE_TITLES = {
   profiles: "Profiles",
   scripts: "Scripts",
   settings: "Settings",
@@ -178,6 +179,7 @@ const PAGE_TITLES: Record<"profiles" | "scripts" | "settings" | "extensions" | "
   trash: "Trash",
   services: "Services",
   agent: "Agent",
+  kernels: "Browser kernels",
 };
 
 const SETTINGS_TABS = [
@@ -1396,15 +1398,18 @@ function App() {
   // "profiles" is the roster; "settings" replaces it in the same content area
   // rather than opening a dialog — Settings outgrew a modal. New profile and
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent">("profiles");
+  const [view, setView] = useState<keyof typeof PAGE_TITLES>("profiles");
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [createProxyOpen, setCreateProxyOpen] = useState(false);
   const [createProxyId, setCreateProxyId] = useState<string | null>(null);
+  const [createKernel, setCreateKernel] = useState("");
+  const [editKernel, setEditKernel] = useState({ original: "", selected: "" });
   const [generatedProxySeed, setGeneratedProxySeed] = useState("");
   const [generatingProxySeed, setGeneratingProxySeed] = useState(false);
   const [editProxyId, setEditProxyId] = useState<string | null>(null);
+  const [editFingerprintBaseline, setEditFingerprintBaseline] = useState<EditProfile["fingerprintBaseline"]>();
   const [editLibraryTouched, setEditLibraryTouched] = useState(false);
   const [chooseProxyFingerprint, setChooseProxyFingerprint] = useState(false);
 
@@ -2886,6 +2891,7 @@ function App() {
     setCreateProxyCheck(EMPTY_PROXY_CHECK);
   };
   const setF = (k: keyof typeof BLANK_FORM, v: string) => {
+    if (k === "engine" || k === "chromiumRuntime") setCreateKernel("");
     if (k === "proxyType" || k === "host" || k === "port" || k === "user" || k === "pass") {
       resetCreateProxyCheck();
     }
@@ -2895,6 +2901,7 @@ function App() {
   // cancelled draft never leaks into the next open.
   const openCreate = () => {
     setCreateProxyId(null);
+    setCreateKernel("");
     setGeneratedProxySeed("");
     resetCreateProxyCheck();
     const defaultPreset = presets.find((preset) => preset.isDefault);
@@ -3001,7 +3008,8 @@ function App() {
       const r = await createProfile({
         name: form.name,
         engine: form.engine,
-        ...(form.engine === "chromium" && !appMode?.legacyRemote ? { chromiumRuntime: form.chromiumRuntime || "cloakbrowser" } : {}),
+        ...(form.engine === "chromium" && !appMode?.legacyRemote ? { chromiumRuntime: appMode?.chromiumRuntime || form.chromiumRuntime || "cloakbrowser" } : {}),
+        ...(useLocalProxyLibrary && createKernel ? { kernelBuildId: createKernel } : {}),
         group: form.group,
         platform: form.platform,
         screen: form.screen,
@@ -3061,6 +3069,7 @@ function App() {
     setEditExpectedVersion(null);
     setEditLive(false);
     setEditEngine(null);
+    setEditFingerprintBaseline(undefined);
     setEditChromiumRuntime("");
     setEditHardware(undefined);
     setTimezoneBusy(false);
@@ -3086,6 +3095,8 @@ function App() {
           blockMedia: p.blockMedia ? "1" : "",
         });
         setEditProxyId(p.proxyId ?? null);
+        setEditKernel({ original: p.kernelBuildId ?? "", selected: p.kernelBuildId ?? "" });
+        setEditFingerprintBaseline(p.fingerprintBaseline);
         setEditLibraryTouched(false);
         setChooseProxyFingerprint(false);
         setEditInitialProxy({ proxy: p.proxy, proxyType: p.proxyType || "http" });
@@ -3180,10 +3191,6 @@ function App() {
     setEditProxyId(proxy?.id ?? null);
     setEditLibraryTouched(true);
     setChooseProxyFingerprint(false);
-    if (proxy?.check?.timezone) {
-      const check = proxy.check;
-      setEditForm((current) => ({ ...current, timezone: check.timezone ?? current.timezone ?? "", locale: check.locale ?? current.locale ?? "" }));
-    }
   };
   const saveEdit = async (newIdentity?: boolean) => {
     if (!editId) return;
@@ -3204,6 +3211,7 @@ function App() {
         name: editForm.name ?? "", group: editForm.group ?? "", platform: editForm.platform ?? "",
         ...(librarySelection ? { proxyId: editProxyId, newProxyIdentity: newIdentity === true }
           : useLocalProxyLibrary ? {} : { proxy: editForm.proxy ?? "", proxyType: editForm.proxyType ?? "http" }),
+        ...(useLocalProxyLibrary && editKernel.selected !== editKernel.original ? { kernelBuildId: editKernel.selected } : {}),
         username: editForm.username ?? "", password: editForm.password ?? "",
         email: editForm.email ?? "", emailPassword: editForm.emailPassword ?? "", twofa: editForm.twofa ?? "",
         tags: editForm.tags ?? "", blockMedia: editForm.blockMedia === "1", ...fingerprintEdits,
@@ -3824,6 +3832,10 @@ function App() {
             <Icon name="user" /><span className="navlabel">{t("Shared with me")}</span><span className="cnt">{sharedProfiles.length}</span>
           </button>}
           {!appMode?.legacyRemote && <>
+            {useLocalProxyLibrary && <button type="button" className={`navitem${view === "kernels" ? " active" : ""}`}
+              data-tip={t("Browser kernels")} title={t("Browser kernels")} onClick={() => setView("kernels")}>
+              <Icon name="settings" /><span className="navlabel">{t("Browser kernels")}</span>
+            </button>}
             <div className="navrow">
               <button type="button" className={`navitem${view === "proxies" ? " active" : ""}`} data-tip={t("Proxies")} title={t("Proxies")} onClick={() => { setView("proxies"); if (storeSnapshot) { enterStore("proxies-tab"); void cloudStore.reload(); } }}>
                 <Icon name="activity" /><span className="navlabel">{t("Proxies")}</span>
@@ -4144,6 +4156,7 @@ function App() {
       )}
 
       {useLocalProxyLibrary && view === "proxies" && <ProxyLibraryPage onChanged={load} />}
+      {useLocalProxyLibrary && view === "kernels" && <BrowserKernelsPage />}
       {!appMode?.legacyRemote && <>
         {!useLocalProxyLibrary && <ProxiesPage profilesWithoutProxy={profilesWithoutProxy} key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} folders={folders} onChanged={load}
@@ -4387,8 +4400,11 @@ function App() {
                             </span>
                           )}
                         </span>
-                        {(p.restartPending || !!p.pendingCookieCount) && (
+                        {(p.restartPending || !!p.pendingCookieCount || p.proxyRelayStatus) && (
                           <span className="status">
+                            {p.proxyRelayStatus && <span className="status-chip warn" role="status">
+                              {p.proxyRelayStatus === "recovering" ? t("Reconnecting proxy") : t("Proxy disconnected. Restart the profile.")}
+                            </span>}
                             {p.restartPending && (
                               <button
                                 type="button"
@@ -5280,19 +5296,23 @@ function App() {
               </div>
               {form.engine === "chromium" && !appMode?.legacyRemote && !appMode?.chromiumRuntime && (
                 <label className="fld">
-                  <span>{t("Chrome version")}</span>
+                  <span>{t(useLocalProxyLibrary ? "Browser kernel" : "Chrome version")}</span>
                   <select value={form.chromiumRuntime} onChange={(e) => setF("chromiumRuntime", e.target.value as "" | "aliasmode")}>
                     {/* CloakBrowser publishes no Mac build after 145. */}
-                    {appMode?.defaultChromiumRuntime
+                    {useLocalProxyLibrary ? <>
+                      <option value="aliasmode">AliasMode Chromium</option><option value="">CloakBrowser</option>
+                    </> : appMode?.defaultChromiumRuntime
                       ? <><option value="aliasmode">{t("AliasMode Chromium 159 (default)")}</option><option value="">{appMode.hostOs === "macos" ? t("CloakBrowser 145") : t("CloakBrowser 146")}</option></>
                       : <><option value="">{appMode?.hostOs === "macos" ? t("CloakBrowser 145 (default)") : t("CloakBrowser 146 (default)")}</option><option value="aliasmode">{t("AliasMode Chromium 159")}</option></>}
                   </select>
                   <small>{!form.chromiumRuntime
                     ? t(CLOAKBROWSER_NOTE)
-                    : t("Downloads once (about 215 MB) on each computer that opens it.")}</small>
+                    : useLocalProxyLibrary ? null : t("Downloads once (about 215 MB) on each computer that opens it.")}</small>
                 </label>
               )}
               {useLocalProxyLibrary ? <>
+                <BrowserKernelPicker family={form.engine === "firefox" ? "firefox" : appMode?.chromiumRuntime || form.chromiumRuntime || "cloakbrowser"}
+                  value={createKernel} onChange={setCreateKernel} disabled={creating} />
                 <ProxyLibraryPicker value={createProxyId} onChange={selectCreateLibraryProxy} disabled={creating || generatingProxySeed} />
                 {createProxyId && <div className="library-actions">
                   <button type="button" className="btn" disabled={creating || generatingProxySeed} onClick={() => void generateProxySeed()}>
@@ -5490,6 +5510,10 @@ function App() {
                     <input value={editForm.tags ?? ""} placeholder="warmup, us, priority" onChange={(e) => setEF("tags", e.target.value)} />
                   </label>
                   <RunOnOpenField profileId={editId} />
+                  {useLocalProxyLibrary && editEngine && <BrowserKernelPicker
+                    family={editEngine === "firefox" ? "firefox" : editChromiumRuntime ? "aliasmode" : "cloakbrowser"}
+                    value={editKernel.selected} onChange={(selected) => setEditKernel((current) => ({ ...current, selected }))}
+                    disabled={editSaving || profiles.some((profile) => profile.id === editId && profile.running)} />}
                   {useLocalProxyLibrary ? <ProxyLibraryPicker value={editProxyId} onChange={selectEditLibraryProxy}
                     invalid={!!editForm.proxyError && !editLibraryTouched} disabled={editSaving || chooseProxyFingerprint} /> : <>
                   <div className="fld-row">
@@ -5596,6 +5620,14 @@ function App() {
                     hardware={editHardware}
                     hostOs={appMode?.hostOs}
                   />}
+                  {editFingerprintBaseline && <details className="fld">
+                    <summary>{t("Fingerprint baseline")}</summary>
+                    <p>{t("Timezone")}: {editFingerprintBaseline.timezone.value} ({t(editFingerprintBaseline.timezone.mode === "manual" ? "Manual" : "Automatic")})</p>
+                    <p>{t("Language")}: {editFingerprintBaseline.languages.value} ({t(editFingerprintBaseline.languages.mode === "manual" ? "Manual" : "Automatic")})</p>
+                    {editFingerprintBaseline.differences.length > 0 && <ul>{editFingerprintBaseline.differences.map(({ field, expected, actual }) =>
+                      <li key={field}>{field}: {expected} → {actual}</li>)}</ul>}
+                    {editFingerprintBaseline.unavailable.length > 0 && <p>{t("Unavailable")}: {editFingerprintBaseline.unavailable.join(", ")}</p>}
+                  </details>}
                   <label className="extchk">
                     <input type="checkbox" checked={editForm.blockMedia === "1"} disabled={editSaving} onChange={(e) => setEF("blockMedia", e.target.checked ? "1" : "")} />
                     <span>{t("Save proxy traffic: block images")}</span>

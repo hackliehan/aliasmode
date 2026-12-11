@@ -117,6 +117,7 @@ export interface UiProfile {
   running: boolean;
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
+  proxyRelayStatus?: import("./managed-proxy-relay.ts").ProxyRelayStatus;
   /** Cookies added while the profile was closed; the next start sets them. */
   pendingCookieCount?: number;
   debugPort?: number;
@@ -158,12 +159,13 @@ function openResponse(
  * from the launches table, which is authoritative for every browser THIS manager
  * started — campaign-launched or dashboard-launched alike (one manager per box).
  */
-export function listUiProfiles(store: ProfileStore): UiProfile[] {
+export function listUiProfiles(store: ProfileStore, relayStatus?: Launcher["proxyRelayStatus"]): UiProfile[] {
   const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
   const meta = store.listProfileMeta();
   const pendingCookies = store.pendingCookieCounts();
   return store.listProfiles().map((p) => {
     const l = launches.get(p.id);
+    const relay = l && relayStatus?.(p.id);
     return {
       id: p.id,
       name: p.name,
@@ -185,6 +187,7 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       customNo: p.customNo ?? "",
       mobilePersona: isMobileUserAgent(p.ua),
       running: !!l,
+      ...(relay ? { proxyRelayStatus: relay } : {}),
       ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
       ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
       ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
@@ -959,6 +962,23 @@ export async function handleUiRequest(
     return noStoreJson({ downloads: runtimeDownloads() });
   }
 
+  if (pathname === "/ui/api/browser-runtimes") {
+    if (!localLibrary) return noStoreJson({ ok: false, error: "Browser kernels are managed in Local mode" }, 404);
+    if (req.method === "GET") return noStoreJson({ ok: true, kernels: launcher.browserKernels() });
+    if (req.method !== "POST") return noStoreJson({ ok: false, error: "Unsupported method" }, 405);
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const { id, action, confirmed } = await req.json() as { id?: unknown; action?: unknown; confirmed?: unknown };
+      if (action === "install") await launcher.installBrowserKernel(id);
+      else if (action === "delete" && confirmed === true) launcher.deleteBrowserKernel(id);
+      else return noStoreJson({ ok: false, error: "Choose an action and confirm any deletion" }, 400);
+      return noStoreJson({ ok: true, kernels: launcher.browserKernels() });
+    } catch (error) {
+      return noStoreJson({ ok: false, error: msg(error) }, 400);
+    }
+  }
+
   if (pathname === "/ui/api/proxy/check" && req.method === "POST") {
     const rejected = rejectUntrustedJsonMutation(req);
     if (rejected) {
@@ -1620,7 +1640,7 @@ export async function handleUiRequest(
       // otherwise show "running" forever and hide the Open action. reconcileOrphans
       // probes active() per launch and drops dead rows (it never kills processes).
       await launcher.reconcileOrphans();
-      return Response.json({ profiles: listUiProfiles(store), healthSources: [], groups: store.listGroups(), folders: store.listFolders() });
+      return Response.json({ profiles: listUiProfiles(store, launcher.proxyRelayStatus?.bind(launcher)), healthSources: [], groups: store.listGroups(), folders: store.listFolders() });
     } catch (error) {
       // Bun renders an uncaught route exception as an HTML 500 page. The React
       // client then cannot expose the actual hub/reconciliation error and only
@@ -1635,12 +1655,12 @@ export async function handleUiRequest(
   if (pathname === "/ui/api/profiles" && req.method === "POST") {
     // Create a new profile: unique id → unique seed → unique fingerprint/UA.
     try {
-      const input = (await req.json()) as NewProfileInput & { proxyId?: unknown; generatedSeed?: unknown };
+      const input = (await req.json()) as NewProfileInput & { proxyId?: unknown; generatedSeed?: unknown; kernelBuildId?: unknown };
       const fromLibrary = "proxyId" in input;
-      if (fromLibrary) {
+      if (fromLibrary || "kernelBuildId" in input) {
         const rejected = rejectUntrustedJsonMutation(req);
         if (rejected) return rejected;
-        if (!localLibrary) throw new ProxyLibraryError("The proxy library is available in Local mode");
+        if (!localLibrary) throw new Error("Proxy and kernel selection are available in Local mode");
       }
       const entry = fromLibrary && input.proxyId !== null ? requireLibraryProxy(store, input.proxyId) : null;
       if (fromLibrary) input.proxy = entry?.spec ?? null;
@@ -1659,6 +1679,7 @@ export async function handleUiRequest(
       // Timezone, language, CPU and save-traffic typed in the form or taken from a fingerprint preset.
       // Validate them before the lookup; they are applied after it, so a typed value wins over the proxy's.
       const fingerprintEdits = creationFingerprintEdits(input);
+      if ("kernelBuildId" in input) launcher.selectBrowserKernel(profile, input.kernelBuildId);
       applyEdits(structuredClone(profile), fingerprintEdits);
       // Best-effort: match the browser clock to the proxy's exit location. A
       // failed lookup keeps the host timezone.
@@ -2614,7 +2635,9 @@ export async function handleUiRequest(
     if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
     if (localLibrary) store.reconcileLibraryProxies();
     return Response.json({ ok: true, profile: {
-      ...profileEditView(p), ...(localLibrary ? { proxyId: store.profileLibraryProxy(id) } : {}),
+      ...profileEditView(p), ...(localLibrary ? {
+        proxyId: store.profileLibraryProxy(id), kernelBuildId: p.kernelBuildId, fingerprintBaseline: store.getFingerprintBaseline(id),
+      } : {}),
     } });
   }
 
@@ -2678,6 +2701,16 @@ export async function handleUiRequest(
       }
       const body = (await req.json()) as { set?: unknown };
       const set = body.set && typeof body.set === "object" ? (body.set as Record<string, unknown>) : {};
+      if ("kernelBuildId" in set) {
+        const rejected = rejectUntrustedJsonMutation(req);
+        if (rejected) return rejected;
+        if (!localLibrary) return noStoreJson({ ok: false, error: "Browser kernels are managed in Local mode" }, 400);
+      }
+      const selectKernel = (profile: Profile) => {
+        if (!("kernelBuildId" in set)) return;
+        try { launcher.selectBrowserKernel(profile, set.kernelBuildId); }
+        catch (error) { throw new ProxyLibraryError(msg(error), 409); }
+      };
       // Every field saves now, also while the browser is open. That browser keeps the identity it
       // launched with; a changed proxy or fingerprint applies at its next start.
       let p = remote ? await remote.getProfile(id).catch(() => null) : store.getProfile(id);
@@ -2692,7 +2725,12 @@ export async function handleUiRequest(
         if (newIdentity && (!entry || blocked() || options.scripts?.runner.usesProfile(id))) {
           throw new ProxyLibraryError("Close the profile and stop any script using it before generating a new fingerprint", 409);
         }
-        const location = entry ? await locationFor(entry) : null;
+        const followsProxy = (profile: Profile) => store.profileLibraryProxy(id) !== (entry?.id ?? null)
+          || proxyIdentityKey(profile.proxy) !== proxyIdentityKey(entry?.spec ?? null);
+        const automaticTimezone = "timezone" in set && !parseStrictTimezone(set.timezone);
+        const automaticLocale = "locale" in set && !normalizeProfileLocale(set.locale);
+        const location = entry && (newIdentity || followsProxy(p) || automaticTimezone || automaticLocale)
+          ? await locationFor(entry) : null;
         checkLibraryProxyRevision(store, entry);
         const latest = store.getProfile(id);
         if (!latest) return noStoreJson({ ok: false, error: "no such profile" }, 404);
@@ -2701,10 +2739,25 @@ export async function handleUiRequest(
         delete set.proxy;
         delete set.proxyType;
         const previousGroup = latest.group;
+        const previousTimezone = latest.timezone;
+        const changedBinding = followsProxy(latest);
         applyEdits(latest, set);
+        selectKernel(latest);
         latest.proxy = entry?.spec ?? null;
         delete latest.proxyError;
-        const located = applyLibraryLocation(latest, location);
+        if (newIdentity) {
+          if (!("timezone" in set)) delete latest.timezoneManual;
+          if (!("locale" in set)) delete latest.localeManual;
+        }
+        const lookupNeeded = !!entry && (newIdentity || changedBinding || automaticTimezone || automaticLocale);
+        const located = lookupNeeded && applyLibraryLocation(latest, location, {
+          timezone: newIdentity || changedBinding || automaticTimezone,
+          locale: newIdentity || changedBinding || automaticLocale,
+        });
+        if (entry && automaticTimezone && !located) {
+          latest.timezone = previousTimezone;
+          syncFirefoxTimezone(latest);
+        }
         store.applyGroupExtensionDefaults(latest, previousGroup, "extensions" in set);
         if (newIdentity) {
           if (!located) throw new ProxyLibraryError("Check the proxy region before generating a fingerprint");
@@ -2718,7 +2771,7 @@ export async function handleUiRequest(
           if ("timezone" in set || located) store.setTimezone(id, latest.timezone);
           if ("cores" in set) store.setHardware(id, latest.hardware);
         }
-        return noStoreJson({ ok: true, ...(entry && !located ? { locationUnavailable: true } : {}), ...restartRequired(store, id) });
+        return noStoreJson({ ok: true, ...(lookupNeeded && !located ? { locationUnavailable: true } : {}), ...restartRequired(store, id) });
       }
       let previousGroup = p.group;
       const proxyChanged = applyEdits(p, set);
@@ -2737,6 +2790,7 @@ export async function handleUiRequest(
         }
       }
       if (!remote) store.applyGroupExtensionDefaults(p, previousGroup, "extensions" in set);
+      selectKernel(p);
       if (remote) await remote.saveProfile(p);
       else {
         store.upsertProfile(p);
@@ -2861,7 +2915,7 @@ export async function handleUiRequest(
       }
       if (action[2] === "close") {
         const launch = store.getLaunch(id);
-        await launcher.captureLocalSession(id);
+        await launcher.captureLocalSession(id, true);
         return (await launcher.stop(id, launch ?? undefined))
           ? Response.json({ ok: true })
           : Response.json({ ok: false, error: "browser teardown unconfirmed" }, { status: 500 });

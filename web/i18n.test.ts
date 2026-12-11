@@ -15,7 +15,9 @@ const tables = {
 // source, or the translation is dead.
 test("every zh-CN and zh-TW key is an English string used in the web source", async () => {
   const sources = await Promise.all(
-    ["app.tsx", "proxies.tsx", "scripts.tsx", "trash.tsx", "proxy-offer.tsx", "store.tsx", "services.tsx", "agent.tsx", "support.tsx", "markdown.tsx", "desktop-update-result.ts"]
+    ["app.tsx", "proxies.tsx", "proxy-library.tsx", "browser-kernels.tsx", "scripts.tsx", "trash.tsx", "proxy-offer.tsx", "store.tsx",
+      "services.tsx", "agent.tsx", "support.tsx", "markdown.tsx", "desktop-update-result.ts", "../ui.ts", "../proxy-library.ts", "../launcher.ts",
+      "../store.ts", "../browser-kernels.ts"]
       .map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()),
   );
   const source = sources.join("\n");

@@ -44,13 +44,17 @@ export async function probeLibraryProxy(
   return check;
 }
 
-export function applyLibraryLocation(profile: Profile, location: SavedProxyCheck | null): boolean {
+export function applyLibraryLocation(
+  profile: Profile,
+  location: SavedProxyCheck | null,
+  fields = { timezone: true, locale: true },
+): boolean {
   if (!location?.timezone || (location.status !== "working" && location.status !== "unstable")) return false;
-  profile.timezone = location.timezone;
-  if (location.locale) profile.locale = location.locale;
-  delete profile.timezoneManual;
-  delete profile.localeManual;
-  syncFirefoxTimezone(profile);
+  if (fields.timezone && !profile.timezoneManual) {
+    profile.timezone = location.timezone;
+    syncFirefoxTimezone(profile);
+  }
+  if (fields.locale && !profile.localeManual && location.locale) profile.locale = location.locale;
   return true;
 }
 

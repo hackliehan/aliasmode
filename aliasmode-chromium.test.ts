@@ -6,6 +6,7 @@ import { windowsSystemTool } from "./browser-install.ts";
 import {
   aliasmodeChromiumArchive,
   aliasmodeChromiumExecutable,
+  ALIASMODE_CHROMIUM_RUNTIME_DIR,
   chromiumComponentsDir,
   CLOAKBROWSER_LINUX_EXECUTABLE_SHA256,
   CLOAKBROWSER_MACOS_EXECUTABLE_SHA256,
@@ -177,7 +178,7 @@ test("a download in progress reports the bytes of its part against the pinned ar
     },
   }, "win32");
   await running;
-  expect(runtimeDownloads()).toEqual([{ runtime: "aliasmode", receivedBytes: 5, totalBytes: 214909917 }]);
+  expect(runtimeDownloads()).toEqual([{ runtime: "aliasmode", buildId: ALIASMODE_CHROMIUM_RUNTIME_DIR, receivedBytes: 5, totalBytes: 214909917 }]);
   finish();
   await installed;
   expect(runtimeDownloads()).toEqual([]);

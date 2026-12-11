@@ -10,6 +10,8 @@ function fixture() {
   const store = new ProfileStore(":memory:");
   const running = new Set<string>();
   const resets: string[] = [];
+  let location: Record<string, unknown> | null = { timezone: "Asia/Tokyo", country_code: "JP", ip: "203.0.113.4",
+    city: "Tokyo", latitude: 35.7, longitude: 139.7 };
   const launcher = {
     proxyEditBlocked: (id: string) => running.has(id),
     resetClosedProxyIdentity: async (id: string, commit: () => void) => { resets.push(id); commit(); },
@@ -19,12 +21,11 @@ function fixture() {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
     }), launcher, store, undefined, {
       proxyCheck: async () => ({ status: "working", successes: 3, attempts: 3, ip: "203.0.113.4" }),
-      timezoneFetch: async () => Response.json({ timezone: "Asia/Tokyo", country_code: "JP", ip: "203.0.113.4",
-        city: "Tokyo", latitude: 35.7, longitude: 139.7 }),
+      timezoneFetch: async () => location ? Response.json(location) : new Response(null, { status: 503 }),
     });
     return { status: response!.status, body: await response!.json() };
   };
-  return { store, running, resets, request };
+  return { store, running, resets, request, setLocation: (next: typeof location) => { location = next; } };
 }
 
 test("Local proxy library reconciles existing profiles and protects shared edits and deletes", async () => {
@@ -50,6 +51,34 @@ test("Local proxy library reconciles existing profiles and protects shared edits
   expect((await request("proxy-library")).body.proxies[0].check).toBeNull();
 });
 
+test("Changing proxies updates automatic fields independently and keeps saved values on failure", async () => {
+  const { store, request, setLocation } = fixture();
+  const save = async (port: string) => (await request("proxy-library", { action: "save", proxy: { ...proxy, port } })).body.proxy.id;
+  const first = await save("443");
+  const second = await save("8443");
+  const third = await save("9443");
+  const { body: { id } } = await request("profiles", { name: "Regions", engine: "firefox", proxyId: first, timezone: "Europe/Paris" });
+  const endpoint = `profiles/${id}/update`;
+  setLocation({ timezone: "America/Los_Angeles", country_code: "US", ip: "203.0.113.5" });
+  expect((await request(endpoint, { set: { proxyId: second } })).status).toBe(200);
+  expect(store.getProfile(id)?.timezone).toBe("Europe/Paris");
+  expect(store.getProfile(id)?.locale).toBe("en-US");
+  expect((await request(endpoint, { set: { proxyId: first, timezone: "", locale: "fr-FR" } })).status).toBe(200);
+  const profile = store.getProfile(id)!;
+  expect(profile.timezone).toBe("Asia/Tokyo");
+  expect(profile.timezoneManual).toBeUndefined();
+  expect(profile.locale).toBe("fr-FR");
+  expect(profile.localeManual).toBe(true);
+  expect(profile.firefox?.config.timezone).toBe("Asia/Tokyo");
+  expect(profile.firefox?.config["navigator.language"]).toBe("fr-FR");
+  setLocation(null);
+  const changed = await request(endpoint, { set: { proxyId: third, locale: "" } });
+  expect(changed.body.locationUnavailable).toBe(true);
+  expect(store.getProfile(id)?.timezone).toBe("Asia/Tokyo");
+  expect(store.getProfile(id)?.locale).toBe("fr-FR");
+  expect(store.getProfile(id)?.localeManual).toBeUndefined();
+});
+
 test("Local profile saves keep or regenerate the fingerprint and session by explicit choice", async () => {
   const { store, resets, request } = fixture();
   const saved = await request("proxy-library", { action: "save", name: "Tokyo", proxy });
@@ -63,14 +92,23 @@ test("Local profile saves keep or regenerate the fingerprint and session by expl
   const profileId = created.body.id;
   const before = store.getProfile(profileId)!;
   expect(before).toMatchObject({ timezone: "Asia/Tokyo", locale: "ja-JP", fingerprintSeed: Number(preview.body.seed) });
-  const keep = await request(`profiles/${profileId}/update`, { set: { proxyId: id, name: "Renamed" } });
+  const endpoint = `profiles/${profileId}/update`;
+  expect((await request(endpoint, { set: { timezone: "America/New_York", locale: "en-US" } })).status).toBe(200);
+  const session = JSON.stringify({ cookies: [{ name: "fixture" }], origins: [] });
+  store.saveSessionBundle(profileId, session);
+  const keep = await request(endpoint, { set: { proxyId: id, name: "Renamed", newProxyIdentity: false } });
   expect(keep.status).toBe(200);
-  expect(store.getProfile(profileId)?.fingerprintSeed).toBe(before.fingerprintSeed);
+  expect(store.getProfile(profileId)).toMatchObject({
+    name: "Renamed", timezone: "America/New_York", timezoneManual: true,
+    locale: "en-US", localeManual: true, fingerprintSeed: before.fingerprintSeed,
+  });
+  expect(store.getSessionBundle(profileId)).toBe(session);
   expect(resets).toEqual([]);
-  const reset = await request(`profiles/${profileId}/update`, { set: { proxyId: id, newProxyIdentity: true } });
+  const reset = await request(endpoint, { set: { proxyId: id, newProxyIdentity: true } });
   expect(reset.status).toBe(200);
   expect(resets).toEqual([profileId]);
   expect(store.getProfile(profileId)?.fingerprintSeed).not.toBe(before.fingerprintSeed);
   expect(store.getProfile(profileId)?.timezone).toBe("Asia/Tokyo");
+  expect(store.getSessionBundle(profileId)).toBeFalsy();
   expect(store.profileLibraryProxy(profileId)).toBe(id);
 });
