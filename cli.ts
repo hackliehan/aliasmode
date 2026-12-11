@@ -399,6 +399,7 @@ function makeLauncher(
   autofill.listen();
   return new Launcher({
     store,
+    localProxyLibrary: !remoteMode,
     autofill,
     dataRoot: defaultDataRoot,
     ...(chromiumRuntimeRoot ? { chromiumRuntimeRoot } : {}),

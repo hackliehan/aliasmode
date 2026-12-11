@@ -15,13 +15,14 @@
  */
 
 import net from "node:net";
-import { openSocks5Tunnel } from "./geoip.ts";
+import tls from "node:tls";
+import { openSocks5Tunnel } from "./socks5-tunnel.ts";
 import { detectSystemProxy, isLoopbackHost, matchesBypass, type SystemProxy } from "./system-proxy.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface UpstreamProxy {
   /** Omitted for backward-compatible HTTP relay callers. */
-  type?: "http" | "socks5";
+  type?: ProxySpec["type"];
   host: string;
   port: number;
   user: string;
@@ -73,16 +74,46 @@ function tcpConnect(host: string, port: number, onSocket: (socket: net.Socket) =
   });
 }
 
+function secureUpstream(socket: net.Socket, host: string, track: (socket: net.Socket) => void): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const secure = tls.connect({
+      socket, host,
+      ...(net.isIP(host) ? {} : { servername: host }),
+      rejectUnauthorized: true,
+      checkServerIdentity: (_hostname, certificate) => tls.checkServerIdentity(host, certificate),
+    });
+    track(secure);
+    const timer = setTimeout(() => secure.destroy(new Error("HTTPS proxy handshake timed out")), HOP_TIMEOUT_MS);
+    const onClose = () => onError(new Error("HTTPS proxy connection closed"));
+    const cleanup = () => {
+      clearTimeout(timer);
+      secure.off("error", onError);
+      secure.off("close", onClose);
+    };
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    secure.once("error", onError);
+    secure.once("close", onClose);
+    secure.once("secureConnect", () => { cleanup(); resolve(secure); });
+  });
+}
+
 /** Reach the upstream proxy through the proxy software on this computer: one HTTP CONNECT hop. */
 async function connectThroughHop(
   hop: SystemProxy,
   up: UpstreamProxy,
   onSocket: (socket: net.Socket) => void,
 ): Promise<net.Socket> {
-  const socket = await tcpConnect(hop.host, hop.port, onSocket, HOP_TIMEOUT_MS);
+  const credentials = hop.auth?.split(":").map(decodeURIComponent) ?? [];
+  if (hop.scheme === "socks5h") {
+    const [user = "", pass = ""] = credentials;
+    return openSocks5Tunnel({ type: "socks5", host: hop.host, port: String(hop.port), user, pass },
+      up.host, up.port, HOP_TIMEOUT_MS, onSocket);
+  }
+  const plain = await tcpConnect(hop.host, hop.port, onSocket, HOP_TIMEOUT_MS);
+  const socket = hop.scheme === "https" ? await secureUpstream(plain, hop.host, onSocket) : plain;
   const target = `${up.host.includes(":") ? `[${up.host}]` : up.host}:${up.port}`;
   // SystemProxy.auth is the URL-encoded `user:password` of a proxy URL.
-  const auth = hop.auth ? Buffer.from(hop.auth.split(":").map(decodeURIComponent).join(":")).toString("base64") : null;
+  const auth = hop.auth ? Buffer.from(credentials.join(":")).toString("base64") : null;
   socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth ? `Proxy-Authorization: Basic ${auth}\r\n` : ""}\r\n`);
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0);
@@ -174,7 +205,11 @@ export function startProxyRelay(up: UpstreamProxy, opts: RelayOptions = {}): Pro
     return socket;
   };
   const detect = opts.detectSystemProxy ?? detectSystemProxy;
-  const dial: DialUpstream = (client, timeoutMs) => dialUpstream(up, detect, track, client, timeoutMs);
+  const dial: DialUpstream = async (client, timeoutMs) => {
+    const socket = await dialUpstream(up, detect, track, client, timeoutMs ?? HOP_TIMEOUT_MS);
+    if (up.type !== "https") return socket;
+    return secureUpstream(socket, up.host, track);
+  };
   const server = net.createServer((client) => handleClient(track(client), up, auth, log, dial));
   server.on("error", (e) => log(`proxy relay server error: ${e.message}`));
   return new Promise((resolve, reject) => {
@@ -265,6 +300,8 @@ function httpConnectTunnel(
     "",
     "",
   ].join("\r\n"));
+  const timer = setTimeout(() => upSock.destroy(new Error("upstream CONNECT timed out")), HOP_TIMEOUT_MS);
+  upSock.once("close", () => clearTimeout(timer));
   let rbuf = Buffer.alloc(0);
   const onUpData = (chunk: Buffer) => {
     rbuf = Buffer.concat([rbuf, chunk]);
@@ -273,6 +310,7 @@ function httpConnectTunnel(
       if (rbuf.length > MAX_HEAD) { client.destroy(); upSock.destroy(); }
       return;
     }
+    clearTimeout(timer);
     upSock.removeListener("data", onUpData);
     const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
     if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed

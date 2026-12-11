@@ -45,7 +45,8 @@ import {
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
-import { startProxyRelay, type ProxyRelay } from "./proxy-relay.ts";
+import { startManagedProxyRelay } from "./managed-proxy-relay.ts";
+import { type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { dpapiKeysReadable, localStateDpapiKey } from "./dpapi.ts";
@@ -95,9 +96,9 @@ function webRtcPolicy(profile: Profile): string {
   return profile.proxy ? "disable_non_proxied_udp" : "default_public_interface_only";
 }
 
-function needsProxyRelay(profile: Profile): boolean {
+function needsProxyRelay(profile: Profile, library = false): boolean {
   return !!profile.proxy && (
-    profile.proxy.type === "socks5"
+    library || profile.proxy.type === "socks5"
     || (profile.proxy.type === "http" && !!profile.proxy.user)
   );
 }
@@ -507,6 +508,7 @@ export function platformHomeUrl(platform: string | undefined, telegramClient: "a
 }
 
 export interface LauncherOptions {
+  localProxyLibrary?: boolean;
   store: ProfileStore;
   autofill?: AutofillBridge;
   /** Path to the CloakBrowser binary. Defaults to $CLOAKBROWSER_BINARY_PATH. */
@@ -998,6 +1000,24 @@ export class Launcher {
    * after CDP/cookie seeding, so this promise is the only thing that catches an
    * overlap during that window.
    */
+  private localProxyLibrary: boolean;
+  private proxyIdentityResets = new Set<string>();
+
+  proxyEditBlocked(profileId: string): boolean {
+    return this.profileDeletionBlocked(profileId) || this.proxyIdentityResets.has(profileId);
+  }
+
+  async resetClosedProxyIdentity(profileId: string, commit: () => void): Promise<void> {
+    if (this.proxyEditBlocked(profileId)) throw new Error("Close the profile before generating a new fingerprint");
+    this.proxyIdentityResets.add(profileId);
+    try {
+      await this.resetUserData(profileId);
+      commit();
+    } finally {
+      this.proxyIdentityResets.delete(profileId);
+    }
+  }
+
   private startsInFlight = new Map<string, Promise<LaunchStartResult>>();
   /** Warnings of the start in flight, added to its result. */
   private startWarnings = new Map<string, string>();
@@ -1016,6 +1036,7 @@ export class Launcher {
   private startAfterStop = new Map<string, Promise<boolean>>();
 
   constructor(opts: LauncherOptions) {
+    this.localProxyLibrary = opts.localProxyLibrary ?? false;
     this.store = opts.store;
     this.dpapiKeysReadable = opts.dpapiKeysReadable ?? ((keys) => dpapiKeysReadable(keys, 15_000));
     this.autofill = opts.autofill;
@@ -1862,6 +1883,7 @@ export class Launcher {
     launchArgs: string[] = [],
     opts: LaunchStartOptions = {},
   ): Promise<LaunchStartResult> {
+    if (this.proxyIdentityResets.has(profileId)) throw new Error("This profile's fingerprint is being regenerated");
     const stopping = this.stopsInFlight.get(profileId);
     const inFlight = this.startsInFlight.get(profileId);
     const requestedHeadless = opts.headless ?? this.headless;
@@ -1946,7 +1968,7 @@ export class Launcher {
     try {
       // A running browser is checked with the identity it was launched with; saved edits wait for its next start.
       const checked = launchedProfile(profile, this.store.getLaunch(profileId));
-      if (checked.proxy?.type === "https" && checked.proxy.user) {
+      if (!this.localProxyLibrary && checked.proxy?.type === "https" && checked.proxy.user) {
         throw new BrowserLaunchError("preflight", "proxy_https_auth");
       }
       this.assertHostCompatibility(checked);
@@ -2139,7 +2161,7 @@ export class Launcher {
       profile = current!;
       profileSnapshot = JSON.stringify(profile);
       // The checks above saw the identity of the browser that ran; this launch uses the saved one.
-      if (profile.proxy?.type === "https" && profile.proxy.user) {
+      if (!this.localProxyLibrary && profile.proxy?.type === "https" && profile.proxy.user) {
         throw new BrowserLaunchError("preflight", "proxy_https_auth");
       }
       this.assertHostCompatibility(profile);
@@ -2272,13 +2294,13 @@ export class Launcher {
     try {
       // Bring up the loopback HTTP/auth-or-SOCKS bridge before launch. Started
       // here (inside the try) so a later failure rolls it back too.
-      if (needsProxyRelay(profile)) {
+      if (needsProxyRelay(profile, this.localProxyLibrary)) {
         const p = profile.proxy!;
         let relay: ProxyRelay;
         try {
-          relay = await startProxyRelay(
+          relay = await startManagedProxyRelay(
             {
-              type: p.type === "socks5" ? "socks5" : "http",
+              type: p.type,
               host: p.host,
               port: Number(p.port),
               user: p.user,
@@ -2735,10 +2757,10 @@ export class Launcher {
       : undefined;
     let reserved = false;
     try {
-      if (needsProxyRelay(profile)) {
+      if (needsProxyRelay(profile, this.localProxyLibrary)) {
         const proxy = profile.proxy!;
-        const relay = await startProxyRelay({
-          type: proxy.type === "socks5" ? "socks5" : "http",
+        const relay = await startManagedProxyRelay({
+          type: proxy.type,
           host: proxy.host, port: Number(proxy.port), user: proxy.user, pass: proxy.pass,
         }, {});
         this.closeRelay(profileId);
@@ -3516,16 +3538,16 @@ export class Launcher {
   private async ensureSurvivorRelay(stored: Profile, launch: LaunchInfo): Promise<boolean> {
     // The browser points at the relay for the proxy it was launched with.
     const profile = launchedProfile(stored, launch);
-    if (!needsProxyRelay(profile)) return false;
+    if (!needsProxyRelay(profile, this.localProxyLibrary)) return false;
     if (this.relays.has(profile.id)) return false;
     if (!launch.relayPort) {
       throw new Error(`proxied survivor ${profile.id} predates the required relay; close it and reopen with the current manager`);
     }
     let relay: ProxyRelay;
     try {
-      relay = await startProxyRelay(
+      relay = await startManagedProxyRelay(
         {
-          type: profile.proxy!.type === "socks5" ? "socks5" : "http",
+          type: profile.proxy!.type,
           host: profile.proxy!.host,
           port: Number(profile.proxy!.port),
           user: profile.proxy!.user,

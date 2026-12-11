@@ -207,7 +207,14 @@ function copyRuntimePackage(
 }
 
 /** Copies the worker scripts, agent files and their Node packages; every desktop bundle needs them. */
-export function stageAgentRuntime(cwd: string, playwrightRoot: string): void {
+export async function stageAgentRuntime(cwd: string, playwrightRoot: string): Promise<void> {
+  const relayWorker = await Bun.build({
+    entrypoints: [join(cwd, "proxy-relay-worker.ts")],
+    outdir: playwrightRoot,
+    naming: "proxy-relay-worker.mjs",
+    target: "node",
+  });
+  if (!relayWorker.success) throw new Error("HTTPS proxy worker failed to bundle");
   cpSync(join(cwd, "playwright-worker.mjs"), join(playwrightRoot, "worker.mjs"));
   cpSync(join(cwd, "playwright-worker.mjs"), join(playwrightRoot, "playwright-worker.mjs"));
   cpSync(join(cwd, "firefox-worker.mjs"), join(playwrightRoot, "firefox-worker.mjs"));
@@ -289,7 +296,7 @@ export async function prepareWindowsBundle(
     cpSync(extractedNode, join(playwrightRoot, "node", "node.exe"));
   }
   if (!statSync(join(playwrightRoot, "node", "node.exe")).isFile()) throw new Error("official Node runtime is incomplete");
-  stageAgentRuntime(cwd, playwrightRoot);
+  await stageAgentRuntime(cwd, playwrightRoot);
 
   const metadata: PreparedBrowserMetadata = { firefox };
   writeFileSync(join(generated, "browser.json"), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");

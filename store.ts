@@ -23,14 +23,16 @@ import type {
 } from "./types.ts";
 import { completeProfileFingerprint, normalizeChromiumRuntime, normalizeProfileEngine } from "./firefox-config.ts";
 import { normalizeProfileHardware, normalizeProfileIdentity } from "./fingerprint.ts";
-import { normalizeProxySpec } from "./proxy.ts";
+import { normalizeProxySpec, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { assertSafeProfileId } from "./profile-id.ts";
 import { assertValidProfile } from "./profile-validation.ts";
 import { mergeCookies } from "./parse.ts";
+import type { LibraryProxy, SavedProxyCheck } from "./proxy-library-types.ts";
 import type { FingerprintPreset } from "./fingerprint-presets.ts";
 
 export class ProfileStore {
   private db: Database;
+  private libraryInUse = new Set<string>();
   /** Called after each profile save, so the app can start the downloads that profile needs. */
   onProfileSaved?: (profile: Profile) => void;
 
@@ -38,6 +40,18 @@ export class ProfileStore {
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS proxy_library (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        result TEXT
+      );
+      CREATE TABLE IF NOT EXISTS profile_proxy_bindings (
+        profile_id TEXT PRIMARY KEY,
+        proxy_id TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS profile_proxy_id ON profile_proxy_bindings (proxy_id);
       CREATE TABLE IF NOT EXISTS profiles (
         id TEXT PRIMARY KEY,
         engine TEXT NOT NULL DEFAULT 'chromium',
@@ -463,6 +477,123 @@ export class ProfileStore {
     this.onProfileSaved?.(p);
   }
 
+  getLibraryProxy(id: string): LibraryProxy | null {
+    const row = this.db.query<LibraryProxyRow, [string]>("SELECT * FROM proxy_library WHERE id = ?").get(id);
+    return row ? readLibraryProxy(row) : null;
+  }
+
+  listLibraryProxies(): LibraryProxy[] {
+    return this.db.query<LibraryProxyRow, []>("SELECT * FROM proxy_library ORDER BY name COLLATE NOCASE, id").all().map(readLibraryProxy);
+  }
+
+  libraryProxyProfiles(id: string): { id: string; name: string }[] {
+    return this.db.query<{ id: string; name: string }, [string]>(`
+      SELECT p.id, p.name FROM profiles p JOIN profile_proxy_bindings b ON p.id = b.profile_id
+      WHERE b.proxy_id = ? ORDER BY p.name COLLATE NOCASE, p.id
+    `).all(id);
+  }
+
+  profileLibraryProxy(id: string): string | null {
+    const row = this.db.query<{ proxy_id: string }, [string]>(
+      "SELECT proxy_id FROM profile_proxy_bindings WHERE profile_id = ?",
+    ).get(id);
+    return row?.proxy_id ?? null;
+  }
+
+  /** Import profile snapshots from older versions and reconcile compatibility API edits.
+   * Include Trash so restored profiles still reference the same saved proxy. */
+  reconcileLibraryProxies(): void {
+    this.transaction(() => {
+      const library = this.listLibraryProxies();
+      const ids = new Map(library.map((entry) => [proxyIdentityKey(entry.spec), entry.id]));
+      this.db.exec("DELETE FROM profile_proxy_bindings WHERE profile_id NOT IN (SELECT id FROM profiles)");
+      const profiles = this.db.query<{ id: string; proxy_json: string | null; proxy_error: string | null }, []>(
+        "SELECT id, proxy_json, proxy_error FROM profiles",
+      ).all();
+      for (const profile of profiles) {
+        const { proxy } = readStoredProxy(profile.proxy_json, profile.proxy_error);
+        const old = this.profileLibraryProxy(profile.id);
+        if (!proxy) {
+          if (old) this.setLibraryBinding(profile.id, null);
+          continue;
+        }
+        const key = proxyIdentityKey(proxy);
+        let id = ids.get(key);
+        if (!id) {
+          id = crypto.randomUUID();
+          this.db.query("INSERT INTO proxy_library (id, name, spec) VALUES (?, ?, ?)").run(id, proxyHostPort(proxy), JSON.stringify(proxy));
+          ids.set(key, id);
+        }
+        if (old !== id) this.setLibraryBinding(profile.id, id);
+      }
+    })();
+  }
+
+  saveLibraryProxy(name: string, spec: ProxySpec, id?: string, connectionBlocked?: (id: string) => boolean): LibraryProxy {
+    return this.transaction(() => {
+      if (id && this.libraryInUse.has(id)) throw new Error("This proxy is currently being applied to a profile");
+      const previous = id ? this.getLibraryProxy(id) : null;
+      if (id && !previous) throw new Error("Proxy no longer exists");
+      const key = proxyIdentityKey(spec);
+      const duplicate = this.listLibraryProxies().find((entry) => entry.id !== id && proxyIdentityKey(entry.spec) === key);
+      if (duplicate) throw new Error("This proxy is already in the library");
+      const nextId = id ?? crypto.randomUUID();
+      const json = JSON.stringify(spec);
+      if (!previous) {
+        this.db.query("INSERT INTO proxy_library (id, name, spec) VALUES (?, ?, ?)").run(nextId, name, json);
+      } else if (proxyIdentityKey(previous.spec) === key) {
+        this.db.query("UPDATE proxy_library SET name = ? WHERE id = ?").run(name, nextId);
+      } else {
+        if (this.libraryProxyProfiles(nextId).some((profile) => connectionBlocked?.(profile.id))) {
+          throw new Error("Close the profiles using this proxy before changing its connection");
+        }
+        this.db.query("UPDATE proxy_library SET name = ?, spec = ?, result = NULL, revision = revision + 1 WHERE id = ?").run(name, json, nextId);
+        this.db.query(`
+          UPDATE profiles SET proxy_json = ?, proxy_error = NULL, timezone_manual = 0, locale_manual = 0
+          WHERE id IN (SELECT profile_id FROM profile_proxy_bindings WHERE proxy_id = ?)
+        `).run(json, nextId);
+      }
+      return this.getLibraryProxy(nextId)!;
+    })();
+  }
+
+  setLibraryProxyCheck(entry: LibraryProxy, result: SavedProxyCheck): boolean {
+    return this.db.query(`UPDATE proxy_library SET result = ? WHERE id = ? AND revision = ?
+      AND (result IS NULL OR json_extract(result, '$.checkedAt') <= json_extract(?, '$.checkedAt'))`)
+      .run(JSON.stringify(result), entry.id, entry.revision, JSON.stringify(result)).changes === 1;
+  }
+
+  async withLibraryProxyInUse<T>(entry: LibraryProxy, action: () => Promise<T>): Promise<T> {
+    if (this.libraryInUse.has(entry.id) || this.getLibraryProxy(entry.id)?.revision !== entry.revision) {
+      throw new Error("This proxy is currently being changed or applied to a profile");
+    }
+    this.libraryInUse.add(entry.id);
+    try { return await action(); }
+    finally { this.libraryInUse.delete(entry.id); }
+  }
+
+  deleteLibraryProxy(id: string): boolean {
+    if (this.libraryInUse.has(id)) throw new Error("This proxy is currently being applied to a profile");
+    if (this.libraryProxyProfiles(id).length) throw new Error("Remove or replace this proxy in the profiles using it first");
+    return this.db.query("DELETE FROM proxy_library WHERE id = ?").run(id).changes === 1;
+  }
+
+  saveProfileWithLibraryProxy(profile: Profile, id: string | null, resetIdentity = false): void {
+    this.transaction(() => {
+      if (resetIdentity) this.clearSavedIdentity(profile.id);
+      this.upsertProfile(profile);
+      this.setLibraryBinding(profile.id, id);
+    })();
+  }
+
+  private setLibraryBinding(profileId: string, id: string | null): void {
+    if (id === null) this.db.query("DELETE FROM profile_proxy_bindings WHERE profile_id = ?").run(profileId);
+    else this.db.query(`
+      INSERT INTO profile_proxy_bindings (profile_id, proxy_id) VALUES (?, ?)
+      ON CONFLICT (profile_id) DO UPDATE SET proxy_id = excluded.proxy_id
+    `).run(profileId, id);
+  }
+
   /**
    * "New identity": save the profile's fresh fingerprint and forget what the old one left here:
    * the saved session, cookies, cookies for the next start, the pinned display scale, stored
@@ -471,13 +602,17 @@ export class ProfileStore {
    */
   resetIdentity(p: Profile): void {
     this.transaction(() => {
-      this.db.query(
-        `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
-           seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
-         WHERE id = ?`,
-      ).run(p.id);
+      this.clearSavedIdentity(p.id);
       this.upsertProfile(p);
     })();
+  }
+
+  private clearSavedIdentity(id: string): void {
+    this.db.query(
+      `UPDATE profiles SET session_json = '', session_restore_pending = 0, cookies_json = '[]', pending_cookies_json = '[]',
+         seeded = 0, display_scale = 0, hardware_json = '', identity_json = '', fp_observed_json = '', fp_expected_json = '', fp_verdict_json = ''
+       WHERE id = ?`,
+    ).run(id);
   }
 
   /** Whether another profile, in Trash or not, has this id in other letter case. */
@@ -1275,4 +1410,10 @@ function readStoredFirefoxOwner(raw: unknown): unknown {
   } catch {
     throw new Error("invalid stored Firefox owner JSON");
   }
+}
+
+type LibraryProxyRow = { id: string; name: string; spec: string; revision: number; result: string | null };
+
+function readLibraryProxy(row: LibraryProxyRow): LibraryProxy {
+  return { id: row.id, name: row.name, spec: JSON.parse(row.spec), revision: row.revision, check: row.result ? JSON.parse(row.result) : null };
 }

@@ -4,12 +4,13 @@ import { win32 } from "node:path";
 export interface SystemProxy {
   host: string;
   port: number;
+  scheme?: "https" | "socks5h";
   /** URL-encoded `user:password` from an environment proxy URL. */
   auth?: string;
   bypass: string[];
 }
 
-export function normalizeProxyAddress(raw: string): { host: string; port: number; auth?: string } | null {
+export function normalizeProxyAddress(raw: string): Omit<SystemProxy, "bypass"> | null {
   let value = raw.trim();
   if (!value) return null;
   const entries = value.split(";").map((entry) => entry.trim()).filter(Boolean);
@@ -22,12 +23,14 @@ export function normalizeProxyAddress(raw: string): { host: string; port: number
   try {
     const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(value);
     const parsed = new URL(hasScheme ? value : `http://${value}`);
-    if (!hasScheme && !parsed.port) return null;
-    const port = Number(parsed.port || 80);
+    if (!hasScheme && !/:\d+$/.test(value)) return null;
+    if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) return null;
+    const scheme = parsed.protocol === "https:" ? "https" : parsed.protocol.startsWith("socks5") ? "socks5h" : undefined;
+    const port = Number(parsed.port || (scheme === "https" ? 443 : scheme === "socks5h" ? 1080 : 80));
     if (!parsed.hostname || !Number.isInteger(port) || port < 1 || port > 65535) return null;
     const host = parsed.hostname.replace(/^\[|\]$/g, "");
     const auth = parsed.username ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ""}` : undefined;
-    return auth ? { host, port, auth } : { host, port };
+    return { host, port, ...(auth ? { auth } : {}), ...(scheme ? { scheme } : {}) };
   } catch {
     return null;
   }
@@ -133,7 +136,7 @@ type OriginRoute = "direct" | "proxy";
 
 function systemProxyUrl(proxy: SystemProxy): string {
   const host = proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host;
-  return `http://${proxy.auth ? `${proxy.auth}@` : ""}${host}:${proxy.port}`;
+  return `${proxy.scheme ?? "http"}://${proxy.auth ? `${proxy.auth}@` : ""}${host}:${proxy.port}`;
 }
 
 /** One direct attempt under the probe timeout. A caller-provided abort

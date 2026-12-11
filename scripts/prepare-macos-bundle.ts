@@ -40,7 +40,7 @@ export async function prepareMacosBundle(cwd = process.cwd()): Promise<void> {
   const firefoxSha256 = await sha256File(join(firefoxRoot, build.executablePath));
 
   cpSync(await installSourceNode(staging), join(playwrightRoot, "node", "node"));
-  stageAgentRuntime(cwd, playwrightRoot);
+  await stageAgentRuntime(cwd, playwrightRoot);
 
   const metadata = {
     firefox: {

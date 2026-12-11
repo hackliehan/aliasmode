@@ -29,7 +29,7 @@ export async function prepareLinuxBundle(cwd = process.cwd()): Promise<void> {
   renameSync(resolve(firefox.path, ...build.executablePath.split("/").map(() => "..")), firefoxRoot);
 
   cpSync(await installSourceNode(staging), join(playwrightRoot, "node", "node"));
-  stageAgentRuntime(cwd, playwrightRoot);
+  await stageAgentRuntime(cwd, playwrightRoot);
 
   const metadata = {
     firefox: {

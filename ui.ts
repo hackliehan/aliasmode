@@ -33,11 +33,13 @@ import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
 import type { ChromiumRuntime, FingerprintVerdict, Profile, CookieRecord, ProxySpec } from "./types.ts";
 import { checkProxy as runProxyCheck, type ProxyCheckResult } from "./proxy-check.ts";
+import { applyLibraryLocation, checkLibraryProxyRevision, handleProxyLibraryRequest, probeLibraryProxy, ProxyLibraryError, requireLibraryProxy } from "./proxy-library.ts";
+import type { LibraryProxy } from "./proxy-library-types.ts";
 import { handleProxyToolsRequest } from "./proxy-tools.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { importInbox, importBuffers, prepareImportBuffers, ProfileImportError, type ImportOverrides } from "./inbox.ts";
 import { hostChromiumRuntime, supportsChromium155Host } from "./aliasmode-chromium.ts";
-import { buildNewProfile, defaultProfileEngine, type NewProfileInput } from "./create.ts";
+import { buildNewProfile, defaultProfileEngine, freshIdentity, type NewProfileInput } from "./create.ts";
 import { waitForHostGpu } from "./host-gpu.ts";
 import { firefoxGraphicsRenderer } from "./firefox-config.ts";
 import { attachTimezones, lookupExitLocation, type ExitLocation, type FetchLike } from "./geoip.ts";
@@ -61,7 +63,7 @@ import {
 } from "./extensions.ts";
 import { decodePortableProfile } from "./portable-profile.ts";
 import { isSafeProfileId, PROFILE_ID_ERROR } from "./profile-id.ts";
-import { normalizeProxySpec, proxyHostPort, proxyLegacyString, type ProxyInput } from "./proxy.ts";
+import { normalizeProxySpec, proxyHostPort, proxyIdentityKey, proxyLegacyString, type ProxyInput } from "./proxy.ts";
 import { convertMobilePersonaToDesktop, editedProfileHardware, hostPlatformOs, isMobileUserAgent } from "./fingerprint.ts";
 import { setFirefoxScreen, syncFirefoxTimezone } from "./firefox-config.ts";
 import { join, resolve, dirname } from "node:path";
@@ -655,6 +657,38 @@ export async function handleUiRequest(
 ): Promise<Response | null> {
   const { pathname } = new URL(req.url);
   if (!pathname.startsWith("/ui/api/")) return null;
+
+  const localLibrary = !remote && !options.cloudBrowser && options.appConfig?.read().mode !== "cloud";
+  const libraryDeps = { fetchLocation: options.timezoneFetch, check: options.proxyCheck };
+  const locationFor = (entry: LibraryProxy) =>
+    entry.check && Date.now() - entry.check.checkedAt < 5 * 60_000
+      ? Promise.resolve(entry.check)
+      : probeLibraryProxy(store, entry, libraryDeps);
+  if (pathname === "/ui/api/proxy-library" || pathname === "/ui/api/proxy-library/fingerprint") {
+    if (!localLibrary) return noStoreJson({ ok: false, error: "The proxy library is available in Local mode" }, 404);
+    if (req.method !== "GET" && req.method !== "POST") return noStoreJson({ ok: false, error: "Unsupported method" }, 405);
+    if (req.method === "POST") {
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+    }
+    if (pathname.endsWith("/fingerprint")) {
+      if (req.method !== "POST") return noStoreJson({ ok: false, error: "POST is required" }, 405);
+      try {
+        const input = await req.json() as NewProfileInput & { proxyId?: unknown };
+        const entry = requireLibraryProxy(store, input.proxyId);
+        const location = await locationFor(entry);
+        checkLibraryProxyRevision(store, entry);
+        const preview = freshIdentity(buildNewProfile({ engine: input.engine, ...(input.engine === "firefox" ? {} : { chromiumRuntime: input.chromiumRuntime }), platformOs: input.platformOs }, (id) => !!store.getProfile(id)), (seed) =>
+          store.listProfiles().some((profile) => profile.fingerprintSeed === seed));
+        if (!applyLibraryLocation(preview, location)) return noStoreJson({ ok: false, error: "Check the proxy region before generating a fingerprint" }, 400);
+        return noStoreJson({ ok: true, seed: String(preview.fingerprintSeed), screen: `${preview.screenWidth}x${preview.screenHeight}` });
+      } catch (error) {
+        return noStoreJson({ ok: false, error: msg(error) }, error instanceof ProxyLibraryError ? error.status : 400);
+      }
+    }
+    return handleProxyLibraryRequest(req, store, { ...libraryDeps, blocked: (id) =>
+      launcher.proxyEditBlocked?.(id) ?? !!store.getLaunch(id) });
+  }
 
   if (pathname === "/ui/api/scripts" || pathname.startsWith("/ui/api/scripts/")) {
     const scripts = options.scripts;
@@ -1601,14 +1635,26 @@ export async function handleUiRequest(
   if (pathname === "/ui/api/profiles" && req.method === "POST") {
     // Create a new profile: unique id → unique seed → unique fingerprint/UA.
     try {
-      const input = (await req.json()) as NewProfileInput;
+      const input = (await req.json()) as NewProfileInput & { proxyId?: unknown; generatedSeed?: unknown };
+      const fromLibrary = "proxyId" in input;
+      if (fromLibrary) {
+        const rejected = rejectUntrustedJsonMutation(req);
+        if (rejected) return rejected;
+        if (!localLibrary) throw new ProxyLibraryError("The proxy library is available in Local mode");
+      }
+      const entry = fromLibrary && input.proxyId !== null ? requireLibraryProxy(store, input.proxyId) : null;
+      if (fromLibrary) input.proxy = entry?.spec ?? null;
+      const generatedSeed = entry && input.generatedSeed !== undefined ? parseStrictSeed(input.generatedSeed) : undefined;
       if (remote && input.chromiumRuntime) throw new Error("AliasMode Chromium is unavailable in legacy Remote mode");
       if (remote) {
         const { id } = await remote.createProfile(input);
         return Response.json({ ok: true, id });
       }
       await waitForHostGpu();
-      const profile = buildNewProfile(input, (id) => !!store.getProfile(id));
+      if (generatedSeed !== undefined && store.listProfiles().some((p) => p.fingerprintSeed === generatedSeed)) {
+        throw new ProxyLibraryError("Fingerprint has already been used; generate another one", 409);
+      }
+      const profile = buildNewProfile(input, (id) => !!store.getProfile(id), generatedSeed === undefined ? undefined : () => generatedSeed);
       if (!options.cloudBrowser) store.applyGroupExtensionDefaults(profile, null, false);
       // Timezone, language, CPU and save-traffic typed in the form or taken from a fingerprint preset.
       // Validate them before the lookup; they are applied after it, so a typed value wins over the proxy's.
@@ -1616,15 +1662,25 @@ export async function handleUiRequest(
       applyEdits(structuredClone(profile), fingerprintEdits);
       // Best-effort: match the browser clock to the proxy's exit location. A
       // failed lookup keeps the host timezone.
-      if (profile.proxy && !("timezone" in fingerprintEdits && "locale" in fingerprintEdits)) {
+      if (!fromLibrary && profile.proxy && !("timezone" in fingerprintEdits && "locale" in fingerprintEdits)) {
         await attachTimezones([profile], options.timezoneFetch, true).catch(() => {});
         syncFirefoxTimezone(profile);
       }
       applyEdits(profile, fingerprintEdits);
       const created = options.cloudBrowser ? await options.cloudBrowser.create(profile) : undefined;
-      if (!created) store.upsertProfile(profile);
+      let locationUnavailable = false;
+      if (fromLibrary) {
+        const location = entry ? await locationFor(entry) : null;
+        checkLibraryProxyRevision(store, entry);
+        locationUnavailable = !!entry && !applyLibraryLocation(profile, location);
+        if (generatedSeed !== undefined && (locationUnavailable || store.listProfiles().some((p) => p.fingerprintSeed === generatedSeed))) {
+          throw new ProxyLibraryError("Check the proxy region and generate another fingerprint", 409);
+        }
+        if (store.getProfile(profile.id)) throw new ProxyLibraryError("Profile already exists; save again", 409);
+        store.saveProfileWithLibraryProxy(profile, entry?.id ?? null);
+      } else if (!created) store.upsertProfile(profile);
       launcher.prefetchFirefoxFontPacks?.([profile]);
-      return Response.json({ ok: true, ...(created ?? { id: profile.id }) });
+      return Response.json({ ok: true, ...(created ?? { id: profile.id }), ...(locationUnavailable ? { locationUnavailable: true } : {}) });
     } catch (e) {
       return Response.json({ ok: false, error: msg(e) }, { status: 400 });
     }
@@ -2556,7 +2612,10 @@ export async function handleUiRequest(
       ? await remote.getProfile(id).catch(() => null)
       : store.getProfile(id);
     if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
-    return Response.json({ ok: true, profile: profileEditView(p) });
+    if (localLibrary) store.reconcileLibraryProxies();
+    return Response.json({ ok: true, profile: {
+      ...profileEditView(p), ...(localLibrary ? { proxyId: store.profileLibraryProxy(id) } : {}),
+    } });
   }
 
   // Apply edits to one profile (Edit modal save).
@@ -2623,6 +2682,44 @@ export async function handleUiRequest(
       // launched with; a changed proxy or fingerprint applies at its next start.
       let p = remote ? await remote.getProfile(id).catch(() => null) : store.getProfile(id);
       if (!p) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
+      if ("proxyId" in set) {
+        const rejected = rejectUntrustedJsonMutation(req);
+        if (rejected) return rejected;
+        if (!localLibrary) throw new ProxyLibraryError("The proxy library is available in Local mode");
+        const entry = set.proxyId === null ? null : requireLibraryProxy(store, set.proxyId);
+        const newIdentity = set.newProxyIdentity === true;
+        const blocked = () => launcher.proxyEditBlocked?.(id) ?? !!store.getLaunch(id);
+        if (newIdentity && (!entry || blocked() || options.scripts?.runner.usesProfile(id))) {
+          throw new ProxyLibraryError("Close the profile and stop any script using it before generating a new fingerprint", 409);
+        }
+        const location = entry ? await locationFor(entry) : null;
+        checkLibraryProxyRevision(store, entry);
+        const latest = store.getProfile(id);
+        if (!latest) return noStoreJson({ ok: false, error: "no such profile" }, 404);
+        const changed = proxyIdentityKey(latest.proxy) !== proxyIdentityKey(entry?.spec ?? null);
+        if ((newIdentity || changed) && blocked()) throw new ProxyLibraryError("Close the profile before changing its proxy or fingerprint", 409);
+        delete set.proxy;
+        delete set.proxyType;
+        const previousGroup = latest.group;
+        applyEdits(latest, set);
+        latest.proxy = entry?.spec ?? null;
+        delete latest.proxyError;
+        const located = applyLibraryLocation(latest, location);
+        store.applyGroupExtensionDefaults(latest, previousGroup, "extensions" in set);
+        if (newIdentity) {
+          if (!located) throw new ProxyLibraryError("Check the proxy region before generating a fingerprint");
+          const seeds = new Set(store.listProfiles().map((profile) => profile.fingerprintSeed));
+          const fresh = freshIdentity(latest, (seed) => seeds.has(seed));
+          await store.withLibraryProxyInUse(entry!, () => launcher.resetClosedProxyIdentity(
+            id, () => store.saveProfileWithLibraryProxy(fresh, entry!.id, true),
+          ));
+        } else {
+          store.saveProfileWithLibraryProxy(latest, entry?.id ?? null);
+          if ("timezone" in set || located) store.setTimezone(id, latest.timezone);
+          if ("cores" in set) store.setHardware(id, latest.hardware);
+        }
+        return noStoreJson({ ok: true, ...(entry && !located ? { locationUnavailable: true } : {}), ...restartRequired(store, id) });
+      }
       let previousGroup = p.group;
       const proxyChanged = applyEdits(p, set);
       // A new proxy gets its exit timezone and language, like a Cloud edit. A failed lookup keeps the saved ones.
@@ -2650,7 +2747,7 @@ export async function handleUiRequest(
     } catch (e) {
       return Response.json(
         { ok: false, error: msg(e) },
-        { status: options.cloudBrowser ? cloudProfileEditorErrorStatus(e) : 500 },
+        { status: e instanceof ProxyLibraryError ? e.status : options.cloudBrowser ? cloudProfileEditorErrorStatus(e) : 500 },
       );
     }
   }

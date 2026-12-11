@@ -71,6 +71,7 @@ export function parseEgressResponse(body: string): EgressInfo | null {
 }
 
 export type EgressLookupFailure =
+  | "timeout"
   | "request_failed"
   | "service_failed"
   | "proxy_authentication_failed";
@@ -84,8 +85,9 @@ export async function fetchDirectEgress(
   const endpoints = opts.endpoints ? [...opts.endpoints] : resolveEgressEndpoints();
   const timeoutMs = opts.timeoutMs ?? 15_000;
   for (const endpoint of endpoints) {
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      const response = await fetchFn(endpoint, { signal: AbortSignal.timeout(timeoutMs) });
+      const response = await fetchFn(endpoint, { signal });
       if (!response.ok) {
         onFailure?.(response.status === 407 ? "proxy_authentication_failed" : "service_failed");
         continue;
@@ -93,8 +95,8 @@ export async function fetchDirectEgress(
       const info = parseEgressResponse(await response.text());
       if (info) return info;
       onFailure?.("service_failed");
-    } catch {
-      onFailure?.("request_failed");
+    } catch (error) {
+      onFailure?.(signal.aborted || (error instanceof Error && /timed out|timeout/i.test(error.message)) ? "timeout" : "request_failed");
       // Try the next independent endpoint.
     }
   }

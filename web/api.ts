@@ -817,6 +817,8 @@ export async function checkProxy(proxy: ProxyCheckInput): Promise<ProxyCheckResu
 }
 
 export interface NewProfileInput {
+  proxyId?: string | null;
+  generatedSeed?: string;
   name?: string;
   /** Browser family selected for a new Local profile. */
   engine?: "chromium" | "firefox";
@@ -899,6 +901,7 @@ export async function fetchDiagnose(): Promise<DiagnoseReport | null> {
 
 // ---- Edit one profile (full detail, incl. secrets — loopback-only) ----------
 export interface EditProfile {
+  proxyId?: string | null;
   id: string;
   name: string;
   engine: "chromium" | "firefox";

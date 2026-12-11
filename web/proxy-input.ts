@@ -1,17 +1,17 @@
 export interface ParsedProxyInput {
-  type: "http" | "socks5";
+  type: "http" | "https" | "socks5";
   host: string;
   port: string;
   user: string;
   pass: string;
 }
 
-function proxyType(value: string, fallback: "http" | "socks5"): "http" | "socks5" {
+function proxyType(value: string, fallback: "http" | "https" | "socks5"): "http" | "https" | "socks5" {
   const normalized = value.trim().toLowerCase().replace(/:$/, "");
   if (!normalized) return fallback;
   if (normalized === "socks" || normalized === "socks5") return "socks5";
-  if (normalized === "http") return "http";
-  throw new Error(`unsupported proxy type “${normalized}” (use http or socks5)`);
+  if (normalized === "http" || normalized === "https") return normalized;
+  throw new Error(`unsupported proxy type “${normalized}” (use http, https, or socks5)`);
 }
 
 function decoded(value: string, label: string): string {
@@ -47,7 +47,7 @@ function validate(result: ParsedProxyInput): ParsedProxyInput {
  */
 export function parsePastedProxy(
   value: string,
-  fallbackType: "http" | "socks5" = "http",
+  fallbackType: "http" | "https" | "socks5" = "http",
 ): ParsedProxyInput {
   // Copied text often carries invisible marks or no-break spaces.
   const raw = value.replace(/[\u200b-\u200d\u2060\ufeff]/g, "").replace(/\u00a0/g, " ").trim();
@@ -76,7 +76,7 @@ export function parsePastedProxy(
   }
 }
 
-function parseStructured(raw: string, fallbackType: "http" | "socks5"): ParsedProxyInput {
+function parseStructured(raw: string, fallbackType: "http" | "https" | "socks5"): ParsedProxyInput {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
     let url: URL;
     try {
@@ -90,7 +90,7 @@ function parseStructured(raw: string, fallbackType: "http" | "socks5"): ParsedPr
     return validate({
       type: proxyType(url.protocol, fallbackType),
       host: url.hostname.replace(/^\[|\]$/g, ""),
-      port: url.port,
+      port: url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : ""),
       user: decoded(url.username, "username"),
       pass: decoded(url.password, "password"),
     });

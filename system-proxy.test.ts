@@ -11,7 +11,7 @@ import {
 
 test("system proxy normalization accepts URLs and Windows per-protocol values", () => {
   expect(normalizeProxyAddress(" http://proxy.example:8080 ")).toEqual({ host: "proxy.example", port: 8080 });
-  expect(normalizeProxyAddress("https://proxy.example:8443")).toEqual({ host: "proxy.example", port: 8443 });
+  expect(normalizeProxyAddress("https://proxy.example:8443")).toEqual({ host: "proxy.example", port: 8443, scheme: "https" });
   expect(normalizeProxyAddress("http=old.example:80; https=new.example:443")).toEqual({ host: "new.example", port: 443 });
   expect(normalizeProxyAddress("broken")).toBeNull();
   expect(normalizeProxyAddress("http://:bad")).toBeNull();

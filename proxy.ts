@@ -115,7 +115,7 @@ function parseProxyUrl(raw: string): ProxySpec {
   return normalizeProxySpec({
     type: url.protocol.replace(/:$/, ""),
     host: url.hostname,
-    port: url.port,
+    port: url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : ""),
     user: decodeCredential(url.username, "username"),
     pass: decodeCredential(url.password, "password"),
   })!;

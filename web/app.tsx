@@ -9,6 +9,8 @@ import "./support.css";
 import { AgentHost } from "./agent.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage } from "./proxies.tsx";
+import { previewProxyFingerprint, ProxyLibraryPage, ProxyLibraryPicker } from "./proxy-library.tsx";
+import type { LibraryProxyView } from "../proxy-library-types.ts";
 import { ServicesPage } from "./services.tsx";
 import { CartIcon, ProxyProviderOffer, ProxyStoreContext, proxyOfferUrl, type ProxySrc } from "./proxy-offer.tsx";
 import { StorePage, useCloudStore } from "./store.tsx";
@@ -1399,6 +1401,13 @@ function App() {
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [createProxyOpen, setCreateProxyOpen] = useState(false);
+  const [createProxyId, setCreateProxyId] = useState<string | null>(null);
+  const [generatedProxySeed, setGeneratedProxySeed] = useState("");
+  const [generatingProxySeed, setGeneratingProxySeed] = useState(false);
+  const [editProxyId, setEditProxyId] = useState<string | null>(null);
+  const [editLibraryTouched, setEditLibraryTouched] = useState(false);
+  const [chooseProxyFingerprint, setChooseProxyFingerprint] = useState(false);
+
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
   const [remoteMcp, setRemoteMcp] = useState<RemoteMcpSettings>({ state: "idle" });
   const [remoteMcpTokenVisible, setRemoteMcpTokenVisible] = useState(false);
@@ -1568,6 +1577,7 @@ function App() {
   const savedSessionRestoreEnabled = useRef(true);
   const desktopUpdateCheckStarted = useRef(false);
   const isCloudMode = appMode?.mode === "cloud";
+  const useLocalProxyLibrary = appMode?.mode === "local" && !appMode.legacyRemote;
   // Profiles that need a proxy. Local mode only: a Cloud profile shows no
   // proxy until its encrypted payload is fetched, so the count would be wrong.
   const profilesWithoutProxy = isCloudMode ? 0 : profiles.filter((p) => !p.proxy?.trim()).length;
@@ -2884,6 +2894,8 @@ function App() {
   // Open prefilled with the folder you're browsing; close always resets so a
   // cancelled draft never leaks into the next open.
   const openCreate = () => {
+    setCreateProxyId(null);
+    setGeneratedProxySeed("");
     resetCreateProxyCheck();
     const defaultPreset = presets.find((preset) => preset.isDefault);
     setForm({ ...BLANK_FORM, engine: appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group: group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "", ...(defaultPreset ? presetCreateFields(defaultPreset.settings) : {}) });
@@ -2959,6 +2971,29 @@ function App() {
       }
     }
   };
+  const selectCreateLibraryProxy = (proxy: LibraryProxyView | null) => {
+    if (proxy?.id !== createProxyId) setGeneratedProxySeed("");
+    setCreateProxyId(proxy?.id ?? null);
+    if (proxy?.check?.timezone) {
+      const check = proxy.check;
+      setForm((current) => ({ ...current, timezone: check.timezone ?? current.timezone, locale: check.locale ?? current.locale }));
+    }
+  };
+  const generateProxySeed = async () => {
+    if (!createProxyId) return;
+    setGeneratingProxySeed(true);
+    setCreateErr(null);
+    try {
+      const result = await previewProxyFingerprint({
+        proxyId: createProxyId, engine: form.engine,
+        ...(form.engine === "chromium" ? { chromiumRuntime: appMode?.chromiumRuntime || form.chromiumRuntime || "cloakbrowser" } : {}),
+        platformOs: form.platformOs,
+      });
+      setGeneratedProxySeed(result.seed);
+      setForm((current) => ({ ...current, screen: result.screen }));
+    } catch (error) { setCreateErr(error instanceof Error ? t(error.message) : String(error)); }
+    finally { setGeneratingProxySeed(false); }
+  };
   const submitCreate = async () => {
     setCreating(true);
     setCreateErr(null);
@@ -2981,11 +3016,14 @@ function App() {
         email: form.email,
         emailPassword: form.emailPassword,
         twofa: form.twofa,
-        proxy: form.host.trim() ? { type: form.proxyType, host: form.host, port: form.port, user: form.user, pass: form.pass } : null,
+        ...(useLocalProxyLibrary
+          ? { proxyId: createProxyId, ...(generatedProxySeed ? { generatedSeed: generatedProxySeed } : {}) }
+          : { proxy: form.host.trim() ? { type: form.proxyType, host: form.host, port: form.port, user: form.user, pass: form.pass } : null }),
       });
       if (r.ok) {
         closeCreate();
         await load();
+        if (r.locationUnavailable) flash(t("Proxy region unavailable. Existing region settings were kept."));
       } else {
         setCreateErr(r.error || "create failed"); // shown inside the modal
       }
@@ -3047,6 +3085,9 @@ function App() {
           fingerprintSeed: p.fingerprintSeed ?? "",
           blockMedia: p.blockMedia ? "1" : "",
         });
+        setEditProxyId(p.proxyId ?? null);
+        setEditLibraryTouched(false);
+        setChooseProxyFingerprint(false);
         setEditInitialProxy({ proxy: p.proxy, proxyType: p.proxyType || "http" });
         setEditInitialFingerprint({
           resolution: p.resolution, platformOs: p.platformOs ?? "", timezone: p.timezone ?? "",
@@ -3135,19 +3176,34 @@ function App() {
       if (editFetchId.current === id && generation === editProxyCheckGeneration.current) setTimezoneBusy(false);
     }
   };
-  const saveEdit = async () => {
+  const selectEditLibraryProxy = (proxy: LibraryProxyView | null) => {
+    setEditProxyId(proxy?.id ?? null);
+    setEditLibraryTouched(true);
+    setChooseProxyFingerprint(false);
+    if (proxy?.check?.timezone) {
+      const check = proxy.check;
+      setEditForm((current) => ({ ...current, timezone: check.timezone ?? current.timezone ?? "", locale: check.locale ?? current.locale ?? "" }));
+    }
+  };
+  const saveEdit = async (newIdentity?: boolean) => {
     if (!editId) return;
+    const librarySelection = useLocalProxyLibrary && (editLibraryTouched || !editForm.proxyError);
+    if (librarySelection && editProxyId && newIdentity === undefined) {
+      setChooseProxyFingerprint(true);
+      return;
+    }
     const fingerprintEdits = Object.fromEntries(Object.entries(editInitialFingerprint)
       .filter(([key, value]) => editForm[key] !== value)
       .map(([key]) => [key, editForm[key] ?? ""]));
-    if (Object.keys(fingerprintEdits).length && !confirm(t(FINGERPRINT_EDIT_WARNING))) return;
+    if ((!librarySelection || !editProxyId) && Object.keys(fingerprintEdits).length && !confirm(t(FINGERPRINT_EDIT_WARNING))) return;
     setEditSaving(true);
     setEditErr(null);
     try {
       if (isCloudMode && !editLive && editExpectedVersion === null) throw new Error("Cloud profile version is missing; close and reopen Edit");
       const r = await updateProfile(editId, {
         name: editForm.name ?? "", group: editForm.group ?? "", platform: editForm.platform ?? "",
-        proxy: editForm.proxy ?? "", proxyType: editForm.proxyType ?? "http",
+        ...(librarySelection ? { proxyId: editProxyId, newProxyIdentity: newIdentity === true }
+          : useLocalProxyLibrary ? {} : { proxy: editForm.proxy ?? "", proxyType: editForm.proxyType ?? "http" }),
         username: editForm.username ?? "", password: editForm.password ?? "",
         email: editForm.email ?? "", emailPassword: editForm.emailPassword ?? "", twofa: editForm.twofa ?? "",
         tags: editForm.tags ?? "", blockMedia: editForm.blockMedia === "1", ...fingerprintEdits,
@@ -3157,9 +3213,10 @@ function App() {
       if (r.ok) {
         closeEdit();
         await load();
+        if (r.locationUnavailable) flash(t("Proxy region unavailable. Existing region settings were kept."));
         if (r.restartRequired) flash(t("Saved. The open browser keeps its current proxy and fingerprint until it restarts."));
       }
-      else if (r.status === 409) {
+      else if (r.status === 409 && !useLocalProxyLibrary) {
         const message = r.error || "Cloud profile changed; reopen Edit before saving";
         closeEdit();
         setActionErr(message);
@@ -4086,13 +4143,14 @@ function App() {
         </div>
       )}
 
+      {useLocalProxyLibrary && view === "proxies" && <ProxyLibraryPage onChanged={load} />}
       {!appMode?.legacyRemote && <>
-        <ProxiesPage profilesWithoutProxy={profilesWithoutProxy} key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
+        {!useLocalProxyLibrary && <ProxiesPage profilesWithoutProxy={profilesWithoutProxy} key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "proxies"} groups={[...(isCloudMode ? [] : [""]), ...groups.slice(1)]} folders={folders} onChanged={load}
           store={storeSnapshot ? (tools) => <StorePage state={storeSnapshot} role={cloudAuth?.workspace?.role} tools={tools}
             selectedProfileIds={profiles.filter((profile) => selected.has(profile.id)).map((profile) => profile.id)}
             requestedQuantity={storeRequest.quantity} focusKey={storeRequest.key} active={view === "proxies"} src={storeEntry.src} entryKey={storeEntry.key}
-            onEnter={enterStore} onReload={cloudStore.reload} onProfilesChanged={load} onSupport={() => setSupportSource("wallet")} /> : undefined} />
+            onEnter={enterStore} onReload={cloudStore.reload} onProfilesChanged={load} onSupport={() => setSupportSource("wallet")} /> : undefined} />}
         <TrashPage key={`trash:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}
           active={view === "trash"} onChanged={load} folderTree={folders} />
       </>}
@@ -5234,6 +5292,15 @@ function App() {
                     : t("Downloads once (about 215 MB) on each computer that opens it.")}</small>
                 </label>
               )}
+              {useLocalProxyLibrary ? <>
+                <ProxyLibraryPicker value={createProxyId} onChange={selectCreateLibraryProxy} disabled={creating || generatingProxySeed} />
+                {createProxyId && <div className="library-actions">
+                  <button type="button" className="btn" disabled={creating || generatingProxySeed} onClick={() => void generateProxySeed()}>
+                    {t(generatingProxySeed ? "Generating…" : "Generate fingerprint from proxy")}
+                  </button>
+                  {generatedProxySeed && <span className="muted">{t("Fingerprint seed")} {generatedProxySeed}</span>}
+                </div>}
+              </> : <>
               <details className="fingerprint-settings" open={createProxyOpen} onToggle={(event) => setCreateProxyOpen(event.currentTarget.open)}>
                 <summary>
                   <span>{t("Proxy")}</span>
@@ -5296,6 +5363,7 @@ function App() {
                 </div>
               </details>
               <ProxyCheckFeedback hasProxy={createHasProxy} state={createProxyCheck} />
+              </>}
               {!appMode?.legacyRemote && (
                 <FingerprintPresetPicker
                   presets={presets}
@@ -5324,7 +5392,7 @@ function App() {
             </div>
             <div className="modal-foot">
               <button className="btn ghost" onClick={closeCreate}>{t("Cancel")}</button>
-              <button className="btn primary" disabled={creating} onClick={submitCreate}>{creating ? t("Creating…") : t("Create profile")}</button>
+              <button className="btn primary" disabled={creating || generatingProxySeed} onClick={submitCreate}>{creating ? t("Creating…") : t("Create profile")}</button>
             </div>
           </div>
         </div>
@@ -5422,6 +5490,8 @@ function App() {
                     <input value={editForm.tags ?? ""} placeholder="warmup, us, priority" onChange={(e) => setEF("tags", e.target.value)} />
                   </label>
                   <RunOnOpenField profileId={editId} />
+                  {useLocalProxyLibrary ? <ProxyLibraryPicker value={editProxyId} onChange={selectEditLibraryProxy}
+                    invalid={!!editForm.proxyError && !editLibraryTouched} disabled={editSaving || chooseProxyFingerprint} /> : <>
                   <div className="fld-row">
                     <label className="fld type">
                       <span>{t("Proxy type")}</span>
@@ -5454,7 +5524,8 @@ function App() {
                     </button>
                   </div>
                   <ProxyCheckFeedback hasProxy={editHasProxy} state={editProxyCheck} />
-                  {!isCloudMode && !appMode?.legacyRemote && (
+                  </>}
+                  {!useLocalProxyLibrary && !isCloudMode && !appMode?.legacyRemote && (
                     <>
                       <div className="proxy-check-actions">
                         <button
@@ -5552,7 +5623,15 @@ function App() {
             </div>
             <div className="modal-foot">
               <button className="btn ghost" onClick={closeEdit}>{t("Cancel")}</button>
-              <button className="btn primary" disabled={editSaving || editLoading || timezoneBusy} onClick={saveEdit}>{editSaving ? t("Saving…") : t("Save changes")}</button>
+              {chooseProxyFingerprint ? <section className="library-role-confirmation" aria-label={t("Choose fingerprint")}>
+                <p>{t("Generating a new fingerprint clears this profile’s browser data, including signed-in sessions, history and bookmarks.")}</p>
+                <div className="library-actions">
+                  <button type="button" className="btn primary" disabled={editSaving} onClick={() => void saveEdit(false)}>{t("Keep current fingerprint")}</button>
+                  <button type="button" className="btn" disabled={editSaving || editRunning} onClick={() => void saveEdit(true)}>{t("Generate fingerprint from proxy")}</button>
+                  <button type="button" className="btn" disabled={editSaving} onClick={() => setChooseProxyFingerprint(false)}>{t("Back")}</button>
+                </div>
+              </section> : <button className="btn primary" disabled={editSaving || editLoading || timezoneBusy}
+                onClick={() => void saveEdit()}>{editSaving ? t("Saving…") : t("Save changes")}</button>}
             </div>
           </div>
         </div>

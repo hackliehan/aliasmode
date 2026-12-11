@@ -35,7 +35,7 @@ test("proxy paste supports bracketed IPv6 and rejects malformed input", () => {
   expect(parsePastedProxy("2001:db8::1:2:1080", "http")).toMatchObject({ host: "2001:db8::1:2", port: "1080" });
   expect(() => parsePastedProxy("not-a-proxy", "http")).toThrow("host:port");
   expect(() => parsePastedProxy("proxy.example:not-a-port:user:pass", "http")).toThrow("invalid proxy port");
-  expect(() => parsePastedProxy("https://u:p@proxy.example:8443", "http")).toThrow("unsupported proxy type");
+  expect(parsePastedProxy("https://u:p@proxy.example:443", "http")).toEqual({ type: "https", host: "proxy.example", port: "443", user: "u", pass: "p" });
 });
 
 test("proxy paste accepts the other common formats the server accepts", () => {

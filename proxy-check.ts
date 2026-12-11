@@ -1,8 +1,10 @@
 /** Pre-save proxy connectivity checks through the same relay used by launched browsers. */
 
+import { egressFetch } from "./egress-fetch.ts";
 import { fetchDirectEgress, type EgressInfo, type EgressLookupOptions } from "./egress.ts";
 import { normalizeProxySpec, type ProxyInput } from "./proxy.ts";
-import { startProxyRelay, type ProxyRelay, type RelayOptions, type UpstreamProxy } from "./proxy-relay.ts";
+import { startManagedProxyRelay } from "./managed-proxy-relay.ts";
+import { type ProxyRelay, type RelayOptions, type UpstreamProxy } from "./proxy-relay.ts";
 import type { ProxySpec } from "./types.ts";
 
 const ATTEMPT_COUNT = 3;
@@ -47,6 +49,8 @@ export interface ProxyCheckOptions extends EgressLookupOptions {
   relayFactory?: RelayFactory;
   /** Bulk runs share the direct-IP lookup, including a failed lookup (null). */
   direct?: EgressInfo | null;
+  /** An explicit relay proves routing without comparing against a direct address. */
+  trustRelay?: boolean;
 }
 
 function safeFailureReason(logs: readonly string[]): ProxyConnectionFailureReason {
@@ -128,7 +132,7 @@ async function proxyAttempt(
   let relay: ProxyRelay | undefined;
   try {
     relay = await options.relayFactory({
-      type: proxy.type === "socks5" ? "socks5" : "http",
+      type: proxy.type,
       host: proxy.host,
       port: Number(proxy.port),
       user: proxy.user,
@@ -139,10 +143,12 @@ async function proxyAttempt(
       options.fetchFn(input, { ...init, proxy: proxyUrl })) as typeof fetch;
     let serviceFailed = false;
     let authenticationFailed = false;
+    let timedOut = false;
     const info = await fetchDirectEgress({
       endpoints: options.endpoints,
       timeoutMs: options.timeoutMs,
     }, proxiedFetch, (failure) => {
+      if (failure === "timeout") timedOut = true;
       if (failure === "service_failed") serviceFailed = true;
       if (failure === "proxy_authentication_failed") authenticationFailed = true;
     });
@@ -152,7 +158,8 @@ async function proxyAttempt(
           info: null,
           reason: authenticationFailed
             ? "authentication_failed"
-            : serviceFailed ? "check_unavailable" : safeFailureReason(logs),
+            : serviceFailed ? "check_unavailable"
+              : timedOut && safeFailureReason(logs) === "connection_failed" ? "timeout" : safeFailureReason(logs),
         };
   } catch {
     return { info: null, reason: safeFailureReason(logs) };
@@ -168,12 +175,9 @@ export async function checkProxy(
 ): Promise<ProxyCheckResult> {
   const proxy = normalizeProxySpec(input);
   if (!proxy) throw new Error("proxy is required");
-  if (proxy.type !== "http" && proxy.type !== "socks5") {
-    throw new Error("unsupported proxy type (use http or socks5)");
-  }
 
-  const fetchFn = options.fetchFn ?? fetch;
-  const relayFactory = options.relayFactory ?? startProxyRelay;
+  const fetchFn = options.fetchFn ?? (egressFetch as typeof fetch);
+  const relayFactory = options.relayFactory ?? startManagedProxyRelay;
   const lookupOptions = { endpoints: options.endpoints, timeoutMs: options.timeoutMs };
   const [direct, attempts] = await Promise.all([
     options.direct === undefined ? fetchDirectEgress(lookupOptions, fetchFn) : options.direct,
@@ -182,5 +186,8 @@ export async function checkProxy(
       () => proxyAttempt(proxy, { ...lookupOptions, fetchFn, relayFactory }),
     )),
   ]);
+  if (options.trustRelay && attempts.every((attempt) => !attempt.info && attempt.reason !== "check_unavailable")) {
+    return { status: "failed", reason: preferredFailureReason(attempts), attempts: attempts.length, successes: 0 };
+  }
   return classifyProxyAttempts(attempts, direct);
 }

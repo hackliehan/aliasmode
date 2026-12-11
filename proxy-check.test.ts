@@ -247,7 +247,7 @@ test("proxy check returns fixed safe failure reasons", async () => {
 
 test("proxy check rejects blank and unsupported proxy input before network activity", async () => {
   await expect(checkProxy({ host: "", port: "" })).rejects.toThrow("proxy is required");
-  await expect(checkProxy({ type: "https", host: "proxy.example", port: "8443" })).rejects.toThrow(
-    "use http or socks5",
+  await expect(checkProxy({ type: "socks4", host: "proxy.example", port: "8443" })).rejects.toThrow(
+    "use http, https, or socks5",
   );
 });

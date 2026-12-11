@@ -356,3 +356,22 @@ button.proxy-referral { width: 100%; font: inherit; text-align: left; cursor: po
   .store-crypto { justify-content: center; }
 }
 button.navbuy { padding: 0; border: 0; background: none; cursor: pointer; }
+
+.library-page { flex: 1; min-width: 0; overflow: auto; padding: 24px; }
+.library-header, .library-actions { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.library-header { justify-content: space-between; margin-bottom: 16px; }
+.library-header h1 { font-size: 1.35rem; margin: 0; }
+.library-search { max-width: 28rem; margin-bottom: 14px; }
+.library-table-scroll { overflow: auto; }
+.library-table { width: 100%; border-collapse: collapse; text-align: start; }
+.library-table :is(th, td) { text-align: start; padding: 10px; border-bottom: 1px solid var(--line, #8884); vertical-align: top; }
+.library-table small, .library-result small { display: block; margin-top: 3px; }
+.library-result strong[data-result="failed"], .library-error { color: var(--danger, #c44646); }
+.library-result strong[data-result="working"] { color: var(--good, #38814f); }
+.library-picker, .library-editor { display: grid; gap: 10px; }
+.library-editor { padding: 12px; border: 1px solid var(--line, #8884); border-radius: 8px; }
+.library-editor h3 { margin: 0; }
+.library-fields { display: grid; grid-template-columns: minmax(95px, auto) minmax(100px, 1fr) minmax(68px, 0.3fr); gap: 8px; }
+.library-actions .grow { min-width: 150px; flex: 1; }
+.library-clear { display: flex; gap: 6px; align-items: center; }
+.library-role-confirmation { padding: 12px; border-top: 1px solid var(--line, #8884); }
