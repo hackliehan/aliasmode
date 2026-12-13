@@ -1337,3 +1337,9 @@ export async function stopAgentConversation(id: string): Promise<AgentConversati
 export async function deleteAgentConversation(id: string): Promise<void> {
   await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
 }
+
+export function syncRequest(action: string, url?: string, username?: string, password?: string) {
+  return scriptRequest("/ui/api/lake-sync", {
+    method: "POST", body: JSON.stringify({ action, url, username, password }),
+  }, "私有云同步");
+}

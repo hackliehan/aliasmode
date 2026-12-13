@@ -20,6 +20,8 @@ src-tauri/resources/playwright/
 .env
 .env.*
 config.json
+lake-sync.json
+lake-sync.json.tmp
 pending-sync.sqlite*
 profiles.sqlite*
 pending-sync.sqlite*

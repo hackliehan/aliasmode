@@ -490,6 +490,15 @@ export class ProfileStore {
     this.onProfileSaved?.(p);
   }
 
+  syncTransaction(apply: () => void): void {
+    this.transaction(apply)();
+  }
+
+  /** Keep a remote proxy ID stable, even for unassigned library entries. */
+  insertSyncProxy(id: string, name: string, spec: ProxySpec): void {
+    this.db.query("INSERT INTO proxy_library (id, name, spec) VALUES (?, ?, ?)").run(id, name, JSON.stringify(spec));
+  }
+
   getLibraryProxy(id: string): LibraryProxy | null {
     const row = this.db.query<LibraryProxyRow, [string]>("SELECT * FROM proxy_library WHERE id = ?").get(id);
     return row ? readLibraryProxy(row) : null;

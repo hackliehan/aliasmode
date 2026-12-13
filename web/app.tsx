@@ -1,3 +1,5 @@
+import { LakeSyncPage, SkillsFields, ServerField } from "./lake-sync.tsx";
+import { syncRequest } from "./api.ts";
 import { Channel } from "@tauri-apps/api/core";
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -180,6 +182,7 @@ const PAGE_TITLES = {
   services: "Services",
   agent: "Agent",
   kernels: "Browser kernels",
+  lake: "私有云同步",
 };
 
 const SETTINGS_TABS = [
@@ -1425,6 +1428,19 @@ function App() {
   const [savedSessionPhase, setSavedSessionPhase] = useState<SavedSessionPhase>("restoring");
   const [scheduledRefreshPending, setScheduledRefreshPending] = useState(false);
   const [authView, setAuthView] = useState<"signin" | "signup" | "verify">("signin");
+  const [syncUrl, setSyncUrl] = useState("");
+  const [savedSyncUrl, setSavedSyncUrl] = useState("");
+  const [skillsUser, setSkillsUser] = useState("");
+  const [skillsPassword, setSkillsPassword] = useState("");
+  const canResume = !!savedSyncUrl && savedSyncUrl === syncUrl;
+  const privateLogin = authView === "signin" && !!syncUrl.trim();
+  useEffect(() => {
+    if (!desktopInvoke()) return;
+    void syncRequest("settings").then(({ url, loggedIn }) => {
+      setSavedSyncUrl(loggedIn ? url : "");
+      setSyncUrl(current => current || url);
+    }).catch(() => {});
+  }, []);
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
@@ -1968,6 +1984,19 @@ function App() {
     } finally {
       setModeBusy(false);
     }
+  };
+
+  const connectPrivate = async () => {
+    setAuthBusy(true);
+    setAuthErr(null);
+    try {
+      await syncRequest(canResume ? "resume" : "connect", syncUrl, skillsUser, skillsPassword);
+      setSkillsPassword("");
+      await chooseMode("local");
+    } catch (e) {
+      setSavedSyncUrl("");
+      setAuthErr((e as Error).message);
+    } finally { setAuthBusy(false); }
   };
 
   const requestModeSwitch = (mode: "local" | "cloud") => {
@@ -3671,21 +3700,28 @@ function App() {
               </>
             ) : (
               <>
-                <h1 id="onboarding-title">{authView === "signin" ? t("Sign in to AliasMode Cloud") : t("Create your Cloud account")}</h1>
-                <p>{t("Sync your profiles across your computers and work with your team.")}</p>
-                <form className="auth-form" onSubmit={(event) => { event.preventDefault(); void submitCloudAuth(); }}>
+                <h1 id="onboarding-title">{privateLogin ? "连接私有云" : authView === "signin" ? t("Sign in to AliasMode Cloud") : t("Create your Cloud account")}</h1>
+                <p>{privateLogin ? "使用 Skills 账号登录，登录态保留 180 天。重启后在侧栏「私有云同步」中上传或下载配置。" : t("Sync your profiles across your computers and work with your team.")}</p>
+                <form className="auth-form" onSubmit={(event) => { event.preventDefault(); if (privateLogin) void connectPrivate(); else void submitCloudAuth(); }}>
+                  {authView === "signin" && desktopInvoke() && <ServerField url={syncUrl} change={url => {
+                    setSyncUrl(url); setAuthErr(null); setAuthNotice(null); setAuthPassword(""); setSkillsPassword("");
+                  }} />}
+                  {privateLogin ? (canResume ? <span>使用已保存的 Skills 登录态</span> : <SkillsFields user={skillsUser} password={skillsPassword} onUser={setSkillsUser} onPassword={setSkillsPassword} />) : <>
                   <label>{t("Email")}<input type="email" autoComplete="email" required value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} /></label>
                   <label>{t("Password")}<input type="password" autoComplete={authView === "signin" ? "current-password" : "new-password"} required value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} /></label>
+                  </>}
                   {authErr && <div className="mode-error" role="alert">{authErr}</div>}
                   {authNotice && <div className="auth-notice" role="status">{authNotice}</div>}
-                  <button className="mode-primary" type="submit" disabled={authBusy}>{authBusy ? t("Working…") : authView === "signin" ? t("Sign in") : t("Create account")}</button>
+                  <button className="mode-primary" type="submit" disabled={authBusy}>{authBusy ? t("Working…") : privateLogin ? (canResume ? "继续使用私有云" : "登录私有云") : authView === "signin" ? t("Sign in") : t("Create account")}</button>
                 </form>
-                <div className="auth-actions">
+                {privateLogin ? <div className="auth-actions"><button type="button" disabled={authBusy} onClick={() => {
+                  setSyncUrl(""); setSkillsPassword(""); setAuthErr(null);
+                }}>使用官方云</button></div> : <div className="auth-actions">
                   <button type="button" onClick={() => { setAuthErr(null); setAuthNotice(null); setAuthView(authView === "signin" ? "signup" : "signin"); }}>
                     {authView === "signin" ? t("Create an account") : t("Back to sign in")}
                   </button>
                   {authView === "signin" && <button type="button" disabled={authBusy} onClick={() => void forgotPassword()}>{t("Forgot password?")}</button>}
-                </div>
+                </div>}
                 {modeErr && <div className="mode-error" role="alert">{modeErr}</div>}
                 <button type="button" className="continue-local" disabled={authBusy} onClick={() => { setModeErr(null); setLocalPrompt(true); }}>{t("Continue locally instead")}</button>
               </>
@@ -3832,6 +3868,10 @@ function App() {
             <Icon name="user" /><span className="navlabel">{t("Shared with me")}</span><span className="cnt">{sharedProfiles.length}</span>
           </button>}
           {!appMode?.legacyRemote && <>
+            {useLocalProxyLibrary && desktopInvoke() && <button type="button" className={`navitem${view === "lake" ? " active" : ""}`}
+              data-tip="私有云同步" title="私有云同步" onClick={() => setView("lake")}>
+              <Icon name="cloud" /><span className="navlabel">私有云同步</span>
+            </button>}
             {useLocalProxyLibrary && <button type="button" className={`navitem${view === "kernels" ? " active" : ""}`}
               data-tip={t("Browser kernels")} title={t("Browser kernels")} onClick={() => setView("kernels")}>
               <Icon name="settings" /><span className="navlabel">{t("Browser kernels")}</span>
@@ -4156,6 +4196,7 @@ function App() {
       )}
 
       {useLocalProxyLibrary && view === "proxies" && <ProxyLibraryPage onChanged={load} />}
+      {useLocalProxyLibrary && view === "lake" && <LakeSyncPage onChanged={load} />}
       {useLocalProxyLibrary && view === "kernels" && <BrowserKernelsPage />}
       {!appMode?.legacyRemote && <>
         {!useLocalProxyLibrary && <ProxiesPage profilesWithoutProxy={profilesWithoutProxy} key={`proxies:${appMode?.mode}:${cloudAuth?.user?.id ?? ""}:${cloudAuth?.workspace?.id ?? ""}`}

@@ -55,3 +55,13 @@ bun cli.ts start --state-root "$HOME/.aliasmode-fork"
 ## 许可证与原仓库
 
 应用采用 [Apache-2.0](LICENSE) 许可证。上游版本和文档见 [AliasMode 原仓库](https://github.com/aliasmode/aliasmode)。
+
+## Skills 私有云同步
+
+桌面版登录页可输入 Skills 服务域名或 HTTPS 根地址。用 Skills 后台账号和密码登录后，应用重启到本地工作区。已使用本地工作区时，可以直接从侧栏「私有云同步」登录。留空服务端地址可使用官方云。
+
+- 在有数据的机器上选择「上传到云端」。其他机器登录同一服务后选择「下载并合并」。每次换机器前请手动上传。
+- 上传会替换云端快照。云端版本更新时必须先下载。下载更新相同 ID 的配置与代理、同名预设，保留本机独有项目。请先关闭相关浏览器窗口。两台机器同时编辑相同配置时，下载会以云端为准。
+- 同步浏览器配置、代理库（含代理凭据）、分组和指纹预设。网站账号密码、Cookie、扩展文件、浏览历史和浏览器内核文件留在本机。
+- 登录态有效期 180 天。「退出私有云」注销当前会话。设备在应用数据目录的 lake-sync.json 保存会话令牌和快照加密密钥，请勿分享该文件。客户端不保存 Skills 密码。
+- 使用 Bun 1.2.21 和项目锁文件构建。Linux、Windows 和 macOS 的安装包分别在对应系统执行 `bun run desktop:build:linux`、`bun run desktop:build:nsis` 和 `bun run desktop:build:macos`。官方更新包不包含本分支改动。

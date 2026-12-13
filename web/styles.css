@@ -1755,3 +1755,10 @@ td.col-tags .chip + .chip { margin-left: 4px; }
 .script-profile.running { color: var(--accent-ink); }.script-profile.failed { color: var(--danger-ink); }.script-profile.succeeded { color: var(--success-ink); }
 .script-profile small { grid-column: 1 / -1; color: var(--danger-ink); }.script-profile small.warning { color: var(--warn-ink); }
 @media (max-width: 700px) { .scripts-layout { grid-template-columns: 1fr; }.scripts-head, .scripts-library-search { align-items: flex-start; flex-direction: column; }.scripts-library-search { align-items: stretch; } }
+
+.lake-panel { max-width: 760px; margin: 0 auto; padding: 24px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); }
+.lake-panel h2 { font-size: 18px; margin: 0 0 12px; }
+.lake-panel p { line-height: 1.7; margin: 12px 0; color: var(--ink-soft); }
+.lake-panel .library-error { color: var(--danger); }
+.lake-panel .library-table { min-width: 0; }
+.lake-actions { display: flex; gap: 8px; flex-wrap: wrap; }

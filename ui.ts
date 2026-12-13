@@ -33,6 +33,7 @@ import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
 import type { ChromiumRuntime, FingerprintVerdict, Profile, CookieRecord, ProxySpec } from "./types.ts";
 import { checkProxy as runProxyCheck, type ProxyCheckResult } from "./proxy-check.ts";
+import { lakeSync } from "./lake-sync.ts";
 import { applyLibraryLocation, checkLibraryProxyRevision, handleProxyLibraryRequest, probeLibraryProxy, ProxyLibraryError, requireLibraryProxy } from "./proxy-library.ts";
 import type { LibraryProxy } from "./proxy-library-types.ts";
 import { handleProxyToolsRequest } from "./proxy-tools.ts";
@@ -660,6 +661,22 @@ export async function handleUiRequest(
 ): Promise<Response | null> {
   const { pathname } = new URL(req.url);
   if (!pathname.startsWith("/ui/api/")) return null;
+
+  if (pathname === "/ui/api/lake-sync") {
+    if (req.method !== "POST" || !options.scripts || !options.paths || remote ||
+        !validAgentAuthorization(req.headers.get("authorization"), options.scripts.nonce))
+      return noStoreJson({ ok: false, error: "Desktop authorization required" }, 403);
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    try {
+      const local = options.runtimeMode === "local" && options.appConfig?.read().mode === "local" && !options.cloudBrowser;
+      const result = await lakeSync(options.paths.root, store, local,
+        id => launcher.proxyEditBlocked?.(id) ?? !!store.getLaunch(id), await req.json());
+      return noStoreJson({ ok: true, ...result });
+    } catch (error) {
+      return noStoreJson({ ok: false, error: msg(error) }, 400);
+    }
+  }
 
   const localLibrary = !remote && !options.cloudBrowser && options.appConfig?.read().mode !== "cloud";
   const libraryDeps = { fetchLocation: options.timezoneFetch, check: options.proxyCheck };
