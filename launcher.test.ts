@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { chromiumTextBucketArgs, textBucket, textBucketFontconfig } from "./real-variation.ts";
 import { closeSync, fstatSync, mkdirSync, openSync, writeFileSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync, statSync, truncateSync } from "node:fs";
 import { join, isAbsolute, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -5320,6 +5321,9 @@ test("at app start, stopped Chromium 155 profiles share their components; CloakB
   const { chromiumRuntime: _runtime, identity: _identity, ...cloak } = buildNewProfile({ engine: "chromium" }, () => false);
   store.upsertProfile(chromium155);
   store.upsertProfile(cloak);
+  // A Cloud profile never opened here has no folder: the sweep skips it without a log line.
+  const neverOpened = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
+  store.upsertProfile(neverOpened);
   const runtimes = join(testDataRoot(store), "runtimes");
   const executable = aliasmodeChromiumExecutable(runtimes, "win32");
   mkdirSync(join(executable, ".."), { recursive: true });
@@ -5345,7 +5349,8 @@ test("at app start, stopped Chromium 155 profiles share their components; CloakB
   });
   launcher.prefetchBrowserRuntimes(store.listProfiles());
   for (let i = 0; i < 100 && !logs.some((line) => line.startsWith("Chromium 155 components shared")); i++) await Bun.sleep(10);
-  expect(logs.find((line) => line.startsWith("Chromium 155 components shared"))).toContain(": 1 stopped profiles checked");
+  expect(logs.find((line) => line.startsWith("Chromium 155 components shared"))).toContain(": 2 stopped profiles checked");
+  expect(logs.filter((line) => line.includes("sharing Chromium components failed"))).toEqual([]);
   expect(existsSync(join(executable, "..", "WidevineCdm", "manifest.json"))).toBe(true);
   expect(existsSync(join(testDataRoot(store), chromium155.id, "WidevineCdm"))).toBe(false);
   expect(existsSync(join(testDataRoot(store), chromium155.id, "component_crx_cache"))).toBe(false);
@@ -6198,4 +6203,64 @@ test("Chromium 155 beta is refused on unsupported hosts before any download", as
   launcher.prefetchBrowserRuntimes([profile]);
   expect(downloads).toBe(0);
   store.close();
+});
+
+test("on a computer that draws in software, AliasMode Chromium shows the host's renderer, no noise, and the profile's text bucket", async () => {
+  const launch = async (hostPlatform: NodeJS.Platform, platformOs: string, software: boolean | undefined) => {
+    const store = new ProfileStore(":memory:");
+    const profile = buildNewProfile({ chromiumRuntime: "aliasmode", platformOs }, () => false);
+    store.upsertProfile(profile);
+    const f = fleet();
+    const spawned: Array<{ args: string[]; env?: Record<string, string> }> = [];
+    const probed: string[] = [];
+    const launcher = newLauncher(store, f, [], undefined, undefined, {
+      hostPlatform,
+      hostArch: "x64",
+      chromiumRuntimeRoot: join(testDataRoot(store), "runtimes"),
+      ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-159/chrome",
+      chromiumSandboxBlocked: () => false,
+      captureFingerprint: async () => null,
+      softwareRendering: async (kind, executable, hostOs) => { probed.push(`${kind} ${hostOs}`); return software; },
+      spawn: (bin, args, env) => {
+        spawned.push({ args, env });
+        return f.spawn(bin, args);
+      },
+    });
+    try {
+      await launcher.start(profile.id);
+      await launcher.stop(profile.id);
+    } finally {
+      store.close();
+    }
+    return { ...spawned[0]!, probed, seed: profile.fingerprintSeed };
+  };
+  const features = (args: string[]) => args.find((arg) => arg.startsWith("--disable-features="));
+
+  const linux = await launch("linux", "linux", true);
+  expect(linux.probed).toEqual(["chromium linux"]);
+  expect(linux.args).toContain("--fingerprint-gpu-host");
+  expect(linux.args).not.toContain("--fingerprint-noise");
+  expect(linux.args.some((arg) => arg.startsWith("--fingerprint-anchor"))).toBe(false);
+  expect(features(linux.args)).toBe("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials,AllowSwiftShaderFallback");
+  const bucket = textBucket(linux.seed, "linux")!;
+  expect(linux.env?.FONTCONFIG_FILE).toEndWith(`${bucket.id}.conf`);
+  expect(readFileSync(linux.env!.FONTCONFIG_FILE!, "utf8")).toBe(textBucketFontconfig(bucket, process.env.FONTCONFIG_FILE || undefined));
+
+  const windows = await launch("win32", "windows", true);
+  expect(windows.args).toContain("--fingerprint-gpu-host");
+  for (const arg of ["--ignore-gpu-blocklist", "--disable-accelerated-2d-canvas", "--disable-gpu-rasterization"]) expect(windows.args).toContain(arg);
+  expect(windows.args.filter((arg) => arg.startsWith("--text-"))).toEqual(chromiumTextBucketArgs(textBucket(windows.seed, "windows")));
+  expect(windows.env?.FONTCONFIG_FILE).toBeUndefined();
+
+  // A GPU, an unknown answer, or a persona of another OS: the launch is as before.
+  for (const [host, os, software] of [["win32", "windows", false], ["win32", "windows", undefined], ["linux", "windows", true]] as const) {
+    const other = await launch(host, os, software);
+    expect(other.args).toContain("--fingerprint-noise");
+    expect(other.args).not.toContain("--fingerprint-gpu-host");
+    expect(other.args.some((arg) => arg.startsWith("--text-"))).toBe(false);
+    expect(features(other.args)).toBe("--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials");
+    if (host === "win32") expect(other.args).toContain("--ignore-gpu-blocklist");
+    expect(other.args).not.toContain("--disable-gpu-rasterization");
+  }
+  expect((await launch("linux", "windows", true)).probed).toEqual([]);
 });

@@ -7,7 +7,7 @@ import {
 import { CLOAKBROWSER_MACOS_VERSION, CLOAKBROWSER_VERSION } from "./browser-install.ts";
 import { FIREFOX_156_RELEASES, type ReleasePin } from "./browser-kernel-pins.ts";
 import {
-  FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, firefoxReleaseArchiveUrl, type FirefoxRuntimeBuild,
+  FIREFOX_R1_BUILDS, FIREFOX_RUNTIME_VERSION, firefoxBuildForHost, firefoxReleaseArchiveUrl, type FirefoxRuntimeBuild,
 } from "./firefox-install.ts";
 import type { Profile } from "./types.ts";
 import type { RuntimeDownload } from "./runtime-download.ts";
@@ -46,14 +46,18 @@ const CHROMIUM_155_PINS: Record<string, ReleasePin> = {
 };
 
 const FIREFOX_156 = "156.0.1-beta.36";
-const FIREFOX_SIZES: Record<string, number> = {
+const R1_SIZES: Record<string, number> = {
   "darwin-arm64": 159108846, "darwin-x64": 167143088, "linux-x64": 168523264, "win32-x64": 184213842,
+};
+
+const FIREFOX_SIZES: Record<string, number> = {
+  "darwin-arm64": 159120808, "darwin-x64": 167148304, "linux-x64": 168543976, "win32-x64": 184233753,
 };
 
 function firefoxKernel(build: FirefoxRuntimeBuild, version: string, revision: number, size: number): BrowserKernel {
   const release = `aliasmode-runtime-${version}-r${revision}`;
   return {
-    label: "AliasMode Firefox", runtime: "firefox", version, revision, default: version === FIREFOX_RUNTIME_VERSION,
+    label: "AliasMode Firefox", runtime: "firefox", version, revision, default: version === FIREFOX_RUNTIME_VERSION && revision === 2,
     ...(version === FIREFOX_156 && revision < 14 ? { notice: "Canvas may change when this browser restarts" as const } : {}),
     dir: `firefox-${version}-r${revision}`, url: firefoxReleaseArchiveUrl(build, version, release), size,
     archiveRoot: "", executable: build.executablePath, archiveSha256: build.archiveSha256, executableSha256: build.executableSha256,
@@ -113,7 +117,9 @@ export function browserKernelCatalog(platform: NodeJS.Platform, arch: string): B
   }
   if (FIREFOX_SIZES[host]) {
     const build = firefoxBuildForHost(platform, arch);
-    kernels.push(firefoxKernel(build, FIREFOX_RUNTIME_VERSION, 1, FIREFOX_SIZES[host]));
+    kernels.push(firefoxKernel(build, FIREFOX_RUNTIME_VERSION, 2, FIREFOX_SIZES[host]));
+    const previous = FIREFOX_R1_BUILDS.find(b => b.platform === platform && b.arch === arch);
+    if (previous && R1_SIZES[host]) kernels.push(firefoxKernel(previous, FIREFOX_RUNTIME_VERSION, 1, R1_SIZES[host]));
     for (let revision = 14; revision >= 7; revision--) {
       const pin = FIREFOX_156_RELEASES[revision]?.[host];
       if (!pin) continue;

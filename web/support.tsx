@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "./i18n.tsx";
-import { CardPaymentView, CryptoPaymentView, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, useNow, watchDeposit, type ActiveDeposit } from "./store.tsx";
+import { readPref, writePref } from "./shell-prefs.ts";
+import {
+  CardPaymentView, CryptoPaymentView, cardPaymentRefused, formatUsd, isStripeCheckoutUrl, mayStillBeCredited, refuseCardPayment, useNow, watchDeposit,
+  type ActiveDeposit,
+} from "./store.tsx";
 import { SupportRequestError, cancelSupportMonthly, createSupport, fetchSupport, updateSupportProfile, type SupportStatus } from "./api.ts";
 import type { Supporter, SupportTier, SupportTierId } from "../contracts/cloud-v1.ts";
 
@@ -140,7 +144,8 @@ export function snoozePrompt(state: PromptState, now: number): PromptState {
 
 export function loadPromptState(): PromptState {
   try {
-    const saved = JSON.parse(localStorage.getItem(PROMPT_KEY) ?? "null");
+    // The cookie outlives a restart of the desktop app; localStorage does not (see shell-prefs).
+    const saved = JSON.parse(readPref(PROMPT_KEY) ?? localStorage.getItem(PROMPT_KEY) ?? "null");
     if (!saved || typeof saved !== "object") return EMPTY_PROMPT;
     const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
     return {
@@ -152,6 +157,7 @@ export function loadPromptState(): PromptState {
 
 function savePromptState(state: PromptState): void {
   try { localStorage.setItem(PROMPT_KEY, JSON.stringify(state)); } catch {}
+  writePref(PROMPT_KEY, JSON.stringify(state));
 }
 
 /** The prompt card's visibility. `note` records a success moment; the context is read when it happens. */
@@ -367,8 +373,9 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
   const [custom, setCustom] = useState("");
   const amountCents = preset === "custom" ? Math.round(Number(custom) * 100) : preset;
   const canUseBalance = owner && balanceCents !== null && balanceCents >= Math.max(amountCents || 0, MIN_BALANCE_CENTS);
-  const [chosenMethod, setMethod] = useState<"balance" | "card" | "crypto">("card");
-  const method = chosenMethod === "balance" && !canUseBalance ? "card" : chosenMethod;
+  const cardOffered = !cardPaymentRefused();
+  const [chosenMethod, setMethod] = useState<"balance" | "card" | "crypto">(cardOffered ? "card" : "crypto");
+  const method = chosenMethod === "balance" && !canUseBalance ? (cardOffered ? "card" : "crypto") : chosenMethod;
   const [monthlyChosen, setMonthlyChosen] = useState(true);
   const monthlyRule = monthlyAvailability(method, state?.available === true && state.canMonthly, supporter);
   const monthly = monthlyRule.allowed && monthlyChosen;
@@ -431,7 +438,9 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
       setDeposit(result.deposit);
       if (result.deposit.method === "card" && !isStripeCheckoutUrl(result.deposit.card?.checkoutUrl)) setError(t("The checkout link is not valid. Try again."));
     } catch (failure) {
-      setError(supportErrorText(failure, t));
+      // NobleProxy refused the card: its text is shown as is, and Pay now pays with crypto.
+      if (failure instanceof SupportRequestError && failure.code === "card_payment_failed") { setError(refuseCardPayment(failure.message)); setMethod("crypto"); }
+      else setError(supportErrorText(failure, t));
     } finally { setBusy(false); }
   };
 
@@ -522,7 +531,7 @@ export function SupportPanel({ source, mode, owner, state, balanceCents, onClose
           {validAmount && after && after.id !== supporter?.tier && <p className="support-unlock"><HeartIcon filled />{t("This makes you an AliasMode {tier} for 3 months.", { tier: tierLabel(after.id, t) })}</p>}
           <div className="fld"><span>{t("Pay with")}</span>
             <div className="segmented support-methods" role="radiogroup" aria-label={t("Payment method")}>
-              <button type="button" role="radio" aria-checked={method === "card"} className={method === "card" ? "active" : ""} onClick={() => setMethod("card")}>{t("Card")}</button>
+              {cardOffered && <button type="button" role="radio" aria-checked={method === "card"} className={method === "card" ? "active" : ""} onClick={() => setMethod("card")}>{t("Card")}</button>}
               <button type="button" role="radio" aria-checked={method === "crypto"} className={method === "crypto" ? "active" : ""} onClick={() => setMethod("crypto")}>{t("Crypto")}</button>
               {canUseBalance && <button type="button" role="radio" aria-checked={method === "balance"} className={method === "balance" ? "active" : ""} onClick={() => setMethod("balance")}>
                 {t("Balance")} <small>{usd(balanceCents ?? 0, language)}</small>

@@ -60,7 +60,7 @@ function ProxyResult({ check }: { check: SavedProxyCheck | null }) {
   </div>;
 }
 
-function ProxyEditor({ previous, onSaved, onCancel }: {
+export function ProxyEditor({ previous, onSaved, onCancel }: {
   previous?: LibraryProxyView; onSaved: (proxy: LibraryProxyView) => void; onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -118,54 +118,11 @@ function ProxyEditor({ previous, onSaved, onCancel }: {
   </section>;
 }
 
-export function ProxyLibraryPage({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { t, language } = useTranslation();
-  const list = useProxies();
-  const [query, setQuery] = useState("");
-  const [editor, setEditor] = useState<LibraryProxyView | "new" | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const visible = list.rows.filter((p) => [p.name, p.type, address(p), p.check?.ip, p.check?.country, p.check?.city, p.check?.timezone]
-    .some((value) => value?.toLowerCase().includes(query.trim().toLowerCase())));
-  const act = async (action: "check" | "delete", row: LibraryProxyView) => {
-    if (action === "delete" && !confirm(t("Delete proxy “{name}”?", { name: row.name }))) return;
-    setBusy(row.id);
-    list.setError("");
-    try {
-      const { proxy } = await request<{ proxy?: LibraryProxyView }>({ action, id: row.id });
-      if (proxy) list.update(proxy);
-      else list.remove(row.id);
-    } catch (error) { list.setError(errorText(error)); }
-    finally { setBusy(null); }
-  };
-  return <main className="library-page">
-    <header className="library-header"><h1>{t("Proxy library")}</h1>
-      <button type="button" className="btn primary" onClick={() => setEditor("new")}>{t("Add proxy")}</button>
-    </header>
-    <label className="fld library-search"><span>{t("Search proxies")}</span><input value={query} type="search" onChange={(e) => setQuery(e.target.value)} /></label>
-    {list.error && <p role="alert" className="library-error">{t(list.error)}</p>}
-    {editor && <ProxyEditor key={editor === "new" ? "new" : editor.id} previous={editor === "new" ? undefined : editor}
-      onCancel={() => setEditor(null)} onSaved={(proxy) => { list.update(proxy); setEditor(null); void onChanged().catch(() => {}); }} />}
-    <div className="library-table-scroll">
-      <table className="library-table">
-        <thead><tr>{["Name", "Address", "Exit IP", "Region / timezone", "Status", "Last checked", "Profiles", "Actions"].map((label) => <th key={label} scope="col">{t(label)}</th>)}</tr></thead>
-        <tbody>{visible.map((p) => <tr key={p.id}>
-          <th scope="row">{p.name}</th><td><strong>{p.type.toUpperCase()}</strong><small>{address(p)}</small></td>
-          <td>{p.check?.ip ?? "—"}</td><td>{[p.check?.country, p.check?.region, p.check?.city].filter(Boolean).join(" · ") || "—"}
-            {p.check?.timezone && <small>{p.check.timezone}</small>}</td>
-          <td><ProxyResult check={p.check} /></td><td>{p.check ? new Date(p.check.checkedAt).toLocaleString(language) : "—"}</td>
-          <td title={p.profiles.map(({ name, id }) => name || id).join("\n")}>{p.profiles.length}</td>
-          <td><div className="library-actions">
-            <button type="button" className="btn" disabled={busy !== null} onClick={() => void act("check", p)}>{busy === p.id ? t("Checking…") : t("Check proxy")}</button>
-            <button type="button" className="btn" disabled={busy !== null} onClick={() => setEditor(p)}>{t("Edit")}</button>
-            <button type="button" className="btn" disabled={p.profiles.length > 0 || busy !== null}
-              title={p.profiles.length ? t("Remove or replace this proxy in the profiles using it first") : undefined}
-              onClick={() => void act("delete", p)}>{t("Delete")}</button>
-          </div></td>
-        </tr>)}</tbody>
-      </table>
-    </div>
-    {!visible.length && <p className="muted">{t(list.loading ? "Loading…" : query.trim() ? "No matching proxies" : "No proxies saved")}</p>}
-  </main>;
+export async function findLibraryProxy(id: string) {
+  const { proxies } = await request<{ proxies: LibraryProxyView[] }>();
+  const entry = proxies.find(p => p.id === id);
+  if (!entry) throw new Error("Proxy no longer exists");
+  return entry;
 }
 
 export function ProxyLibraryPicker({ value, onChange, disabled, invalid }: {

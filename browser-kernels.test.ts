@@ -53,7 +53,10 @@ test("Local kernel selection validates the family and protects a referenced buil
 test("Firefox historical revisions are distinct and retain their documented compatibility notice", () => {
   const catalog = browserKernelCatalog("darwin", "arm64");
   const builds = catalog.filter((kernel) => kernel.runtime === "firefox");
-  expect(builds.map((kernel) => kernel.revision)).toEqual([1, 14, 13, 12, 11, 10, 9, 8, 7]);
+  expect(builds.map((kernel) => kernel.revision)).toEqual([2, 1, 14, 13, 12, 11, 10, 9, 8, 7]);
+  expect(builds.filter(b => b.default).map(b => b.revision)).toEqual([2]);
+  expect(builds[0]!.url).toContain("-r2/");
+  expect(builds[1]!.url).toContain("-r1/");
   expect(new Set(builds.map((kernel) => kernel.dir)).size).toBe(builds.length);
   const r14 = builds.find((kernel) => kernel.version === "156.0.1-beta.36" && kernel.revision === 14)!;
   const r13 = builds.find((kernel) => kernel.revision === 13)!;

@@ -42,6 +42,7 @@ export type CloudErrorCode =
   | "owner_only"
   | "partner_unavailable"
   | "partner_rejected"
+  | "card_payment_failed"
   | "record_not_found"
   | "monthly_unavailable"
   | "internal_error";
@@ -107,6 +108,8 @@ export interface CloudInvitation {
   acceptedAt: number | null;
   revokedAt: number | null;
   createdAt: number;
+  /** Folder access the invited member gets on acceptance. Absent on servers older than migration 0025. */
+  grants?: Array<{ folderName: string; permission: FolderPermission }>;
 }
 
 export interface CloudMember {
@@ -503,6 +506,7 @@ export interface MoveProfileRequest {
 export interface CreateInvitationRequest {
   email: string;
   role: "admin" | "member";
+  grants?: Array<{ folderName: string; permission: FolderPermission }>;
 }
 
 export interface CreateInvitationResponse {
@@ -772,6 +776,8 @@ export interface GetWalletResponse {
   /** Newest first, at most 50. */
   entries: CloudWalletEntry[];
   pendingDeposits: CloudPendingDeposit[];
+  /** Where the app sells proxies: its own store, or links to the NobleProxy page. Absent on older Clouds = in_app. */
+  proxyStoreMode?: "in_app" | "link";
 }
 
 export interface CloudPendingDeposit {
@@ -786,6 +792,9 @@ export interface CreateDepositRequest {
   /** 500..1000000 ($5.00 to $10,000.00); outside that range the answer is 400 deposit_amount_out_of_range. */
   amountCents: number;
   method: "card" | "crypto";
+  /** Stable id of the app install (1..128 chars). NobleProxy blocks card testing by it: a blocked card payment
+      answers 402 card_payment_failed with a message to show as is; crypto is never blocked. */
+  deviceId?: string;
 }
 
 export interface DepositResponse {
@@ -854,11 +863,18 @@ export interface CloudProxyOrder {
   type: string;
   country: string;
   quantity: number;
-  expiresAt: number;
+  /** null only on a NobleProxy account order with no end date. */
+  expiresAt: number | null;
   autoRenew: boolean;
   renewalStatus: ProxyRenewalStatus;
   renewalFailure: ProxyRenewalFailure | null;
   proxies: CloudPurchasedProxy[];
+  /** Set on orders the user bought on nobleproxy.com with a NobleProxy account linked to this workspace. They are
+      read live from NobleProxy and are managed and renewed there: AliasMode cannot change their auto-renew.
+      Absent on orders bought in AliasMode. */
+  source?: "nobleproxy-account";
+  /** The order name on NobleProxy, on account orders only. */
+  label?: string | null;
 }
 
 export interface ProxyPurchaseResponse {
@@ -1002,6 +1018,8 @@ export interface CreateSupportRequest extends SupportProfileFields {
   source: string;
   /** Card and workspace owner only, else 400 monthly_unavailable. */
   monthly?: boolean;
+  /** Stable id of the app install, as in CreateDepositRequest; card may answer 402 card_payment_failed. */
+  deviceId?: string;
 }
 
 export type CreateSupportResponse =

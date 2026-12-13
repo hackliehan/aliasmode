@@ -296,10 +296,12 @@ export function fitFirefoxWindow(config: Record<string, JsonValue>, display?: { 
  * real window position) or that are a tell: navigator.globalPrivacyControl is true without the
  * Sec-GPC header stock Firefox sends with it, and audio:seed adds noise to audio that stock Firefox
  * renders the same on every computer and OS, so it changed signals that must stay exact (a constant
- * 0.5 signal, silence) and gave sums no stock Firefox gives.
+ * 0.5 signal, silence) and gave sums no stock Firefox gives. aliasmode:textSeed changes glyph widths
+ * no stock Firefox has, so text must measure as in stock; the engine reads the key only if present.
  */
 const DROPPED_LAUNCH_KEYS = [
   "canvas:seed", "fonts:spacing_seed", "window.screenX", "window.screenY", "navigator.globalPrivacyControl", "audio:seed",
+  "aliasmode:textSeed",
 ];
 
 /** The persona OS of a computer: its Node platform name. */
@@ -313,12 +315,14 @@ export function hostPersonaOs(platform: string): PersonaOs {
  * exact shape. A value the profile stores itself is kept, unless no real desktop of its system
  * shows it (fitDesktopPersona, a macOS card that is not Apple's). On a display smaller than the
  * profile's screen the window fits `hostAvail`, the display's available area, and the screen keeps
- * its size: a window smaller than its screen is normal.
+ * its size: a window smaller than its screen is normal. On a computer that draws in software
+ * (`softwareHost`, software-host.ts) the profile shows that computer's software renderer and draws
+ * without noise, as stock Firefox there does; its text bucket comes with the launch (real-variation.ts).
  */
 export function firefoxLaunchConfig(
   profile: Profile, windowLabel?: { text: string; badge?: string }, fontsDir?: string, webRtcIp?: string, intelMac?: { vendor?: MacGraphicsVendor },
   hostAvail?: { width: number; height: number }, hostCores = availableParallelism(), geolocation?: ProfileGeolocation,
-  closedLoopbackPorts?: string, hostOs: PersonaOs = hostPersonaOs(process.platform),
+  closedLoopbackPorts?: string, hostOs: PersonaOs = hostPersonaOs(process.platform), softwareHost = false,
 ): Record<string, JsonValue> {
   const config = { ...profile.firefox!.config };
   for (const key of DROPPED_LAUNCH_KEYS) delete config[key];
@@ -330,10 +334,8 @@ export function firefoxLaunchConfig(
   if (fontsDir) config["aliasmode:fontsDir"] = fontsDir;
   else delete config["aliasmode:fontsDir"];
   const seed = (key: string) => deterministicSeed(`${profile.fingerprintSeed}:${key}`);
-  // Without these, profiles on one computer read back the same canvas and WebGL pixels and
-  // measure the same text widths.
+  // Without these, profiles on one computer read back the same canvas and WebGL pixels.
   config["aliasmode:canvasSeed"] ??= seed("aliasmode:canvasSeed");
-  config["aliasmode:textSeed"] ??= seed("aliasmode:textSeed");
   const os = firefoxPersonaOs(profile, config);
   const graphics = replacedGraphics(profile, config, intelMac);
   if (graphics) {
@@ -347,11 +349,6 @@ export function firefoxLaunchConfig(
   if (Number(config["navigator.hardwareConcurrency"]) > hostCores) config["navigator.hardwareConcurrency"] = hostCores;
   // With the stock list every profile of one OS shows the same fonts.
   if (isStrings(config.fonts)) config.fonts = firefoxProfileFonts(os, config.fonts, (group) => seedFraction(seed(`fonts:${group}`)), !fontsDir);
-  // Of the Hiragino faces the macOS font pack holds only Hiragino Sans GB, so on another computer
-  // the others cannot load, and a listed font that never loads is a tell.
-  if (fontsDir && os === "macos" && isStrings(config.fonts)) {
-    config.fonts = config.fonts.filter((font) => !/^\.?(Hiragino|ヒラギノ)/.test(font) || /Sans GB|^ヒラギノ角ゴ 簡体中文/.test(font));
-  }
   // A persona of this computer's OS gets this computer's own voices, as stock Firefox shows them (a
   // list of our own is a tell: sites read the Camoufox voice list alone). Another OS's persona gets a
   // list measured on that OS: a speech-dispatcher grid for Linux, the voice lists for Windows and macOS.
@@ -383,6 +380,10 @@ export function firefoxLaunchConfig(
   if (!profile.proxy) config["network:ipv4Only"] ??= true;
   fitDesktopPersona(config, os);
   fitFirefoxWindow(config, hostAvail);
+  if (softwareHost) {
+    for (const key of Object.keys(config)) if (/^webGl2?:/.test(key)) delete config[key];
+    config["aliasmode:canvasSeed"] = 0;
+  }
   return config;
 }
 

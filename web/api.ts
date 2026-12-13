@@ -410,6 +410,7 @@ export interface CloudTeamState {
   invitations: Array<{
     id: string; email: string; role: "admin" | "member"; expiresAt: number;
     acceptedAt: number | null; revokedAt: number | null; createdAt: number;
+    grants?: Array<{ folderName: string; permission: "view" | "edit" }>;
   }>;
 }
 
@@ -421,7 +422,7 @@ export async function fetchCloudTeam(): Promise<CloudTeamState> {
   return { folders: body.folders, members: body.members, invitations: body.invitations };
 }
 
-export async function cloudWorkspaceAction(action: string, input: Record<string, string | null>): Promise<any> {
+export async function cloudWorkspaceAction(action: string, input: Record<string, unknown>): Promise<any> {
   const path = "/ui/api/cloud-workspace";
   const response = await fetch(path, {
     method: "POST", headers: { "Content-Type": "application/json" },
