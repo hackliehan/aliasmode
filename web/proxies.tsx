@@ -657,7 +657,7 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
           {proxyFolderRows(folderNames, folders, "", t("Ungrouped")).map((row) => <option key={row.name} value={`folder:${row.name}`}>{"  ".repeat(row.depth)}{row.label}</option>)}
         </select>}
         {library && <button className="btn" disabled={!!busy} onClick={() => setEditing("new")}>{t("Add proxy")}</button>}
-        <button type="button" className="btn" disabled={!!busy} onClick={() => { setError(null); setNotice(null); setAdding(true); }}><Ico name="plus" />{t("Add proxies")}</button>
+        <button type="button" className="btn" disabled={!!busy} onClick={() => { setError(null); setNotice(null); setAdding(true); }}><Ico name="plus" />{library ? t("Batch import") : t("Add proxies")}</button>
         <button type="button" className="btn primary" disabled={!!busy || !shown.length} onClick={() => void runChecks(narrowed ? proxyCheckTarget(shown) : undefined)}>
           <Ico name="check" />{busy === "check" ? t("Checking…") : narrowed ? t("Check shown") : t("Check all")}
         </button>
@@ -728,7 +728,7 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
     </div>}
     {result.total > 0 && <Pager {...result} onPage={setPage} />}
     <div className="proxy-list-foot">
-      <p className="tools-footnote proxy-list-note">{t("A check opens no browser and changes no setting. Profiles that share a proxy are one row. HTTPS proxies cannot be checked.")}</p>
+      <p className="tools-footnote proxy-list-note">{library ? t("Click a proxy name to edit it. Shared proxies are checked once.") : t("A check opens no browser and changes no setting. Profiles that share a proxy are one row. HTTPS proxies cannot be checked.")}</p>
       <label className="proxy-auto"><span>{t("Automatic check")}</span>
         <select className="select" value={autoCheck} onChange={(event) => chooseAutoCheck(Number(event.target.value))}>
           {AUTO_CHECK_CHOICES.map((hours) => <option key={hours} value={hours}>{hours === 0 ? t("Off") : hours === 1 ? t("Every hour") : t("Every {hours} hours", { hours })}</option>)}
@@ -740,7 +740,7 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
   const addDialog = adding && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeAdd(); }}
     onKeyDown={(event) => { if (event.key === "Escape") closeAdd(); }}>
     <div className="modal proxy-replace proxy-add" role="dialog" aria-modal="true" aria-labelledby="proxy-add-title">
-      <div className="modal-head"><span id="proxy-add-title">{t("Add proxies")}</span>
+      <div className="modal-head"><span id="proxy-add-title">{library ? t("Batch import") : t("Add proxies")}</span>
         <button type="button" className="modal-close" aria-label={t("Close")} disabled={!!busy} onClick={closeAdd}><Ico name="close" /></button></div>
       <div className="modal-body">
         <p className="tools-hint">{library ? t("Paste one proxy per line. Saved proxies stay in your library after assignment.") : t("Paste one proxy per line. They stay saved until a profile uses them: pick one in New profile, or use them in Replace proxies.")}</p>

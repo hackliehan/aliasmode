@@ -1,3 +1,4 @@
+import * as egress from "./egress-fetch.ts";
 import { expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -555,10 +556,8 @@ test("Cloud user/update of an open profile follows the exit language unless the 
     cloudBrowser: { canEditLive: () => true, commitLiveEdit: async (profile: any) => { committed.push(profile); return true; } } as any,
     log: () => {},
   });
-  const realFetch = globalThis.fetch;
-  const lookups = spyOn(globalThis, "fetch").mockImplementation(((url: string | URL | Request, init?: RequestInit) => String(url).startsWith(`http://127.0.0.1:${server.port}/`)
-    ? realFetch(url, init)
-    : Promise.resolve(Response.json({ status: "success", timezone: "Europe/Paris", countryCode: "FR", country_code: "FR" }))) as typeof fetch);
+  const lookups = spyOn(egress, "egressFetch").mockImplementation(async () =>
+    Response.json({ status: "success", timezone: "Europe/Paris", countryCode: "FR", country_code: "FR" }));
   try {
     for (const profile of [follow, typed]) {
       const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/user/update`, {

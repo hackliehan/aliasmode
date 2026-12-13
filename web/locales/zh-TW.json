@@ -1297,6 +1297,8 @@
   "{added} proxies saved.": "已儲存 {added} 個代理。",
   "The saved proxies could not be deleted. Try again.": "無法刪除已儲存的代理。請重試。",
   "Not in use": "未使用",
+  "Batch import": "批次匯入",
+  "Click a proxy name to edit it. Shared proxies are checked once.": "點擊名稱可編輯代理。多個設定檔共用的代理只檢測一次。",
   "Add proxies": "新增代理",
   "Delete {count} saved": "刪除 {count} 個已儲存代理",
   "Delete this saved proxy": "刪除此已儲存代理",
