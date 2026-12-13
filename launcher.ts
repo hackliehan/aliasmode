@@ -54,6 +54,9 @@ import { captureFingerprint, recordCapture, updateFingerprintBaseline } from "./
 import { openChromiumPages } from "./cdp.ts";
 import type { FingerprintSample } from "./diagnose.ts";
 import { claimedScreenArea, watchWindowFit } from "./window-fit.ts";
+import {
+  applyWindowsTaskbarIcon, ensureLinuxTaskbarEntry, linuxProfileWmClass, type WindowsTaskbarIconHandle,
+} from "./taskbar-icon.ts";
 import { applySessionToEndpoint, bundleTabUrls, canonicalUserPageUrl, parseCapturedSessionBundle, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError, telegramHomeClient } from "./session.ts";
 import { resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
 import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
@@ -964,6 +967,7 @@ export class Launcher {
   private hostAvail: { width: number; height: number } | null;
   private watchWindowFitFn?: typeof watchWindowFit;
   private windowFits = new Map<string, { stop(): void }>();
+  private windowsTaskbarIcons = new Map<string, WindowsTaskbarIconHandle>();
   private killPidFn: (pid: number) => Promise<void>;
   private killProcessGroupFn: (processGroupId: number) => Promise<void>;
   private readProcessSnapshotFn?: () => Promise<HostProcessSnapshot | null>;
@@ -1129,7 +1133,8 @@ export class Launcher {
     this.hostTimezone = opts.hostTimezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.hostScale = opts.hostScale ?? hostDisplayScale();
     this.hostAvail = opts.hostAvail ?? hostDisplayAvail();
-    this.watchWindowFitFn = opts.watchWindowFit ?? (this.unsafeDisableIdentityGates ? undefined : watchWindowFit);
+    // Allow users to maximize and freely resize browser windows instead of forcing them back down.
+    this.watchWindowFitFn = opts.watchWindowFit;
     this.killPidFn = opts.killPid ?? killByPid;
     this.killProcessGroupFn = opts.killProcessGroup ?? killProcessGroup;
     this.readProcessSnapshotFn = opts.readProcessSnapshot
@@ -1691,12 +1696,14 @@ export class Launcher {
     // Chromium 155 on a scaled Windows display measures both in CSS pixels; see pageScreen.
     const screen = this.pageScreen(profile);
     const [winW, winH] = launchWindowSize(screen.screenWidth, screen.screenHeight, this.windowWidthScale, this.windowHeightScale);
+    const explicitWindowSize = forwardedArgs.some((arg) => arg.startsWith("--window-size="));
     const args = [
       `--remote-debugging-port=${port}`,
       `--remote-debugging-address=127.0.0.1`,
       `--user-data-dir=${userDataDir}`,
       `--window-size=${winW},${winH}`,
       `--window-position=0,0`,
+      ...(!headless && !explicitWindowSize ? ["--start-maximized"] : []),
       `--no-first-run`,
       `--no-default-browser-check`,
       // The session launcher opens the window MINIMIZED (/MIN) so it doesn't steal focus, and
@@ -1712,7 +1719,10 @@ export class Launcher {
       // and across thousands of Cloud profiles that reached 166 GB on one operator's
       // machine. Cookies/site data are separate stores; this only trims asset caching.
       `--disk-cache-size=${20 * 1024 * 1024}`,
-      ...deriveFingerprintFlags(screen, undefined, softwareHost),
+      ...deriveFingerprintFlags(screen, undefined, softwareHost).filter((flag) =>
+        headless || this.unsafeDisableIdentityGates || explicitWindowSize
+          || (!flag.startsWith("--fingerprint-screen-width=") && !flag.startsWith("--fingerprint-screen-height=")),
+      ),
       // On a computer that draws in software, the profile's Windows text bucket (real-variation.ts).
       ...(softwareHost && this.hostPlatform === "win32" ? chromiumTextBucketArgs(textBucket(profile.fingerprintSeed, "windows")) : []),
       // Only profiles made with the engine's second media device table; the rest keep their devices.
@@ -1728,6 +1738,16 @@ export class Launcher {
     // keyring stops the browser with a password dialog.
     if (this.hostPlatform === "linux" && (profile.chromiumRuntime || this.downloadsCloakBrowser())) {
       args.push("--password-store=basic");
+    }
+    // Give each Linux browser window its own WM_CLASS / Wayland app_id so the taskbar/dock
+    // displays a dedicated per-profile labeled icon instead of stacking every window together.
+    if (
+      this.hostPlatform === "linux"
+      && !headless
+      && !this.unsafeDisableIdentityGates
+      && !forwardedArgs.some((arg) => arg.startsWith("--class="))
+    ) {
+      args.push(`--class=${linuxProfileWmClass(profile.id)}`);
     }
     // Chrome blocks WebGL on a Windows computer with no graphics card, and in most remote desktop
     // sessions. Chromium 155 then shows no card at all. With the blocklist ignored, it shows the
@@ -1895,6 +1915,26 @@ export class Launcher {
   /** AliasMode's own Chromium 155 builds take the window label as a launch switch. Pages can read a title script, so CloakBrowser gets no label. */
   private nativeWindowLabel(profile: Profile): boolean {
     return !!profile.chromiumRuntime && ALIASMODE_CHROMIUM_WINDOW_LABEL;
+  }
+
+  private applyWindowsIcon(profile: Profile, pid: number, userDataDir: string): void {
+    if (this.hostPlatform !== "win32" || this.unsafeDisableIdentityGates || pid <= 0) return;
+    const profileId = profile.id;
+    this.windowsTaskbarIcons.get(profileId)?.release();
+    this.windowsTaskbarIcons.delete(profileId);
+    void applyWindowsTaskbarIcon({ profileId, name: profile.name, pid, userDataDir })
+      .then((handle) => {
+        if (!handle) return;
+        if (this.store.getLaunch(profileId)?.pid !== pid) {
+          handle.release();
+          return;
+        }
+        this.windowsTaskbarIcons.get(profileId)?.release();
+        this.windowsTaskbarIcons.set(profileId, handle);
+      })
+      .catch((err) => {
+        this.log(`${profileId}: could not apply Windows taskbar icon (${err instanceof Error ? err.message : String(err)})`);
+      });
   }
 
   private startWindowFit(profile: Profile, ws: string, sample: FingerprintSample | null): void {
@@ -2554,12 +2594,28 @@ export class Launcher {
       if (kernel) this.store.markKernelMajor(profileId, Number.parseInt(kernel.version, 10), kernel.dir);
       this.store.recordLaunch(provisionalLaunch);
       this.autofill?.install(provisionalLaunch);
+      let linuxDesktopFile: string | undefined;
+      if (this.hostPlatform === "linux" && !headless && !this.unsafeDisableIdentityGates) {
+        try {
+          const entry = ensureLinuxTaskbarEntry({ profileId: profile.id, name: profile.name, userDataDir });
+          linuxDesktopFile = `${entry.wmClass}.desktop`;
+        } catch (err) {
+          this.log(`${profileId}: could not prepare Linux taskbar icon (${err instanceof Error ? err.message : String(err)})`);
+        }
+      }
       spawnAttempted = true;
       try {
+        const spawnEnv = profile.chromiumRuntime || linuxDesktopFile
+          ? {
+            ...(profile.chromiumRuntime ? ALIASMODE_CHROMIUM_ENV : {}),
+            ...(profile.chromiumRuntime && fontconfigFile ? { FONTCONFIG_FILE: fontconfigFile } : {}),
+            ...(linuxDesktopFile ? { CHROME_DESKTOP: linuxDesktopFile } : {}),
+          }
+          : undefined;
         proc = this.spawnFn(
           spawnVerifiedBinary.path,
           args,
-          profile.chromiumRuntime ? { ...ALIASMODE_CHROMIUM_ENV, ...(fontconfigFile ? { FONTCONFIG_FILE: fontconfigFile } : {}) } : undefined,
+          spawnEnv,
         );
       } catch {
         throw new BrowserLaunchError("process_spawn");
@@ -2791,7 +2847,10 @@ export class Launcher {
       // larger display would be bigger than that screen. Keep the window no larger than it.
       if (profile.chromiumRuntime && !headless && this.watchWindowFitFn) {
         this.startWindowFit(profile, ws, sample);
+      } else if (!headless && !this.unsafeDisableIdentityGates && !launchArgs.some((arg) => arg.startsWith("--window-size="))) {
+        await maximizeWindowOnce(ws).catch(() => {});
       }
+      if (!headless) this.applyWindowsIcon(profile, proc.pid, userDataDir);
       return { ws, port, nativeSessionRestored, ...(restoreLastSession ? { nativeSessionLoaded: true } : {}) };
     } catch (err) {
       // Roll back partial state so a failed start can't leak a zombie — including the relay, which
@@ -3078,6 +3137,7 @@ export class Launcher {
       this.markIdentityCertified(profileId);
       if (pendingSession) this.store.markSessionRestored(profileId, pendingSession);
       if (kernelSession) this.store.markKernelSwitchRestored(profileId, kernelSession);
+      if (!headless) this.applyWindowsIcon(profile, launch.pid, userDataDir);
       return { ws: launch.ws, port, nativeSessionRestored, ...(nativeSessionLoaded ? { nativeSessionLoaded: true } : {}) };
     } catch (error) {
       if (reserved) {
@@ -3487,6 +3547,8 @@ export class Launcher {
     // in-memory resource intact so a later retry still knows what it owns.
     this.store.clearLaunch(profileId);
     this.windowFits.get(profileId)?.stop();
+    this.windowsTaskbarIcons.get(profileId)?.release();
+    this.windowsTaskbarIcons.delete(profileId);
     if (launch.firefoxOwner) forgetFirefoxOwner(launch.firefoxOwner);
     this.autofill?.retire(profileId, launch);
     this.liveReserved.delete(launch.debugPort);
@@ -5071,16 +5133,17 @@ function raiseWindow(browserWsUrl: string, targetId?: string): Promise<void> {
         const win = await send("Browser.getWindowForTarget", { targetId: page.targetId });
         const windowId = win?.windowId;
         if (windowId == null) throw new Error("no window to raise");
-        // Restore first if it was minimized.
-        if (win?.bounds?.windowState && win.bounds.windowState !== "normal" && (!targetId || win.bounds.windowState === "minimized")) {
+        const wasMaximized = win?.bounds?.windowState === "maximized";
+        // Restore first only if it was minimized (never un-maximize an intentionally maximized window).
+        if (win?.bounds?.windowState === "minimized") {
           await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
         }
         if (process.platform === "linux") {
           // WSLg/Linux: windowState (minimize/restore) is a no-op, so it can't raise. But GEOMETRY
           // changes ARE honored — a brief height wiggle forces the compositor to re-present and
-          // foreground the window. Touch ONLY width/height (never left/top) so it doesn't drift.
+          // foreground a normal window. Skip for maximized windows so focusing does not un-maximize.
           const b = (await send("Browser.getWindowForTarget", { targetId: page.targetId }))?.bounds;
-          if (b && typeof b.width === "number" && typeof b.height === "number") {
+          if (b && b.windowState !== "maximized" && typeof b.width === "number" && typeof b.height === "number") {
             const shrink = Math.max(240, b.height - 90);
             await send("Browser.setWindowBounds", { windowId, bounds: { width: b.width, height: shrink } });
             await sleep(200);
@@ -5089,10 +5152,10 @@ function raiseWindow(browserWsUrl: string, targetId?: string): Promise<void> {
         } else if (!targetId || process.platform !== "darwin") {
           // Windows/macOS: a background app can't call SetForegroundWindow at will, but RESTORING a
           // window FROM minimized is the OS-sanctioned exception that brings it to the front + focuses
-          // it. A quick minimize→normal cycle is the reliable raise on the operator's Windows desktop.
+          // it. A quick minimize→restore cycle is the reliable raise on the operator's Windows desktop.
           await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } });
           await sleep(120);
-          await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+          await send("Browser.setWindowBounds", { windowId, bounds: { windowState: wasMaximized ? "maximized" : "normal" } });
         }
         // Also issue the platform activate, in case the WM honors it alongside.
         await send("Target.activateTarget", { targetId: page.targetId });
@@ -5106,6 +5169,55 @@ function raiseWindow(browserWsUrl: string, targetId?: string): Promise<void> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** One-shot best-effort maximize on fresh launch; never re-applies so users can freely resize afterward. */
+async function maximizeWindowOnce(wsUrl: string): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let ws: WebSocket;
+    try { ws = new WebSocket(wsUrl); } catch { resolve(); return; }
+    let id = 0;
+    const pending = new Map<number, (v: any) => void>();
+    const finish = () => {
+      clearTimeout(timer);
+      try { ws.close(); } catch {}
+      for (const res of pending.values()) res(undefined);
+      pending.clear();
+      resolve();
+    };
+    const timer = setTimeout(finish, 3000);
+    const send = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<any>((res) => {
+        const myId = ++id;
+        pending.set(myId, res);
+        try { ws.send(JSON.stringify({ id: myId, method, params })); } catch { res(undefined); }
+      });
+    ws.onerror = finish;
+    ws.onclose = finish;
+    ws.onmessage = (ev) => {
+      let msg: any;
+      try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch { return; }
+      if (msg?.id && pending.has(msg.id)) {
+        const res = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        res(msg.error ? undefined : msg.result);
+      }
+    };
+    ws.onopen = async () => {
+      try {
+        const targets = await send("Target.getTargets");
+        const page = (targets?.targetInfos ?? []).find((t: { type: string; targetId: string }) => t.type === "page");
+        if (page) {
+          const win = await send("Browser.getWindowForTarget", { targetId: page.targetId });
+          if (typeof win?.windowId === "number" && win?.bounds?.windowState !== "maximized") {
+            await send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "maximized" } });
+          }
+        }
+      } finally {
+        finish();
+      }
+    };
+  });
 }
 
 const IS_WINDOWS = process.platform === "win32";
