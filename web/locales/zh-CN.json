@@ -1376,5 +1376,12 @@
   "Check the proxy details.": "请检查代理信息。",
   "Use {type}": "使用 {type}",
   "Save anyway": "仍然保存",
-  "Checking proxy…": "正在检查代理…"
+  "Checking proxy…": "正在检查代理…",
+  "Close the profiles using this proxy before deleting it": "请先关闭使用此代理的配置再删除",
+  "Delete proxy": "删除代理",
+  "Delete this proxy": "删除此代理",
+  "Delete proxy {name}?": "删除代理 {name}？",
+  "Delete this proxy and remove it from {count} linked profiles?": "删除此代理并从以下 {count} 个关联配置中移除？（配置本身会保留，改为无代理）",
+  "Delete {count} proxies": "删除 {count} 个代理",
+  "Delete {proxies} proxies and remove them from {profiles} linked profiles?": "删除选中的 {proxies} 个代理，并从 {profiles} 个关联配置中移除？（配置本身会保留，改为无代理）"
 }

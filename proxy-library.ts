@@ -3,7 +3,7 @@ import { lookupExitLocation, type FetchLike } from "./geoip.ts";
 import { localeForCountry, localeForTimezone } from "./profile-locale.ts";
 import { checkProxy, type ProxyCheckResult } from "./proxy-check.ts";
 import { normalizeProxySpec, proxyHostPort, type ProxyInput } from "./proxy.ts";
-import type { LibraryProxy, LibraryProxyView, SavedProxyCheck } from "./proxy-library-types.ts";
+import type { LibraryProxy, LibraryProxyPreflight, LibraryProxyView, SavedProxyCheck } from "./proxy-library-types.ts";
 import type { ProfileStore } from "./store.ts";
 import type { Profile, ProxySpec } from "./types.ts";
 
@@ -58,6 +58,42 @@ export function applyLibraryLocation(
   return true;
 }
 
+function alternativeProxyTypes(type: ProxySpec["type"]): ProxySpec["type"][] {
+  if (type === "http") return ["socks5", "https"];
+  if (type === "socks5") return ["http", "https"];
+  return ["http", "socks5"];
+}
+
+function resolveLibrarySpec(
+  previous: LibraryProxy | null,
+  proxy: ProxyInput | undefined,
+  clearCredentials: boolean | undefined,
+): ProxySpec {
+  const credentials = clearCredentials ? { user: "", pass: "" }
+    : proxy?.user || proxy?.pass ? { user: proxy.user, pass: proxy.pass }
+    : { user: previous?.spec.user, pass: previous?.spec.pass };
+  const spec = normalizeProxySpec({ ...proxy, ...credentials });
+  if (!spec) throw new ProxyLibraryError("Enter the proxy address and port");
+  return spec;
+}
+
+export async function preflightLibraryProxy(
+  spec: ProxySpec,
+  check?: (proxy: ProxySpec) => Promise<ProxyCheckResult>,
+): Promise<LibraryProxyPreflight> {
+  const run = (candidate: ProxySpec) => check?.(candidate) ?? checkProxy(candidate, { direct: null, trustRelay: true });
+  const result = await run(spec);
+  if (result.status !== "failed") return { ok: true, result };
+  if (result.reason === "dns_failed") return { ok: false, type: spec.type, result };
+  for (const other of alternativeProxyTypes(spec.type)) {
+    const candidate = await run({ ...spec, type: other }).catch(() => null);
+    if (candidate && (candidate.status === "working" || candidate.status === "unstable")) {
+      return { ok: false, type: spec.type, result, alternative: { type: other, result: candidate } };
+    }
+  }
+  return { ok: false, type: spec.type, result };
+}
+
 export async function handleProxyLibraryRequest(
   req: Request, store: ProfileStore, deps: {
     blocked: (id: string) => boolean;
@@ -82,9 +118,17 @@ export async function handleProxyLibraryRequest(
       await probeLibraryProxy(store, entry, deps);
       return reply({ ok: true, proxy: view(requireLibraryProxy(store, id)) });
     }
+    if (action === "preflight") {
+      const previous = id === undefined ? null : requireLibraryProxy(store, id);
+      const spec = resolveLibrarySpec(previous, proxy, clearCredentials);
+      return reply({ ok: true, preflight: await preflightLibraryProxy(spec, deps.check) });
+    }
     if (action === "delete") {
       const entry = requireLibraryProxy(store, id);
-      store.deleteLibraryProxy(entry.id);
+      if (store.libraryProxyProfiles(entry.id).length && confirmed !== true) {
+        throw new ProxyLibraryError("Remove or replace this proxy in the profiles using it first", 400);
+      }
+      store.deleteLibraryProxy(entry.id, { detachProfiles: confirmed === true, blocked: deps.blocked });
       return reply({ ok: true });
     }
     if (action !== "save") throw new ProxyLibraryError("Unknown proxy library operation");
@@ -92,11 +136,7 @@ export async function handleProxyLibraryRequest(
     if (previous && store.libraryProxyProfiles(previous.id).length && confirmed !== true) {
       throw new ProxyLibraryError("Confirm the profiles affected by this change", 409);
     }
-    const credentials = clearCredentials ? { user: "", pass: "" }
-      : proxy?.user || proxy?.pass ? { user: proxy.user, pass: proxy.pass }
-      : { user: previous?.spec.user, pass: previous?.spec.pass };
-    const spec = normalizeProxySpec({ ...proxy, ...credentials });
-    if (!spec) throw new ProxyLibraryError("Enter the proxy address and port");
+    const spec = resolveLibrarySpec(previous, proxy, clearCredentials);
     const label = (typeof name === "string" ? name.trim() : "") || proxyHostPort(spec);
     if (label.length > 120) throw new ProxyLibraryError("Proxy name must be 120 characters or fewer");
     const entry = store.saveLibraryProxy(label, spec, previous?.id, deps.blocked);

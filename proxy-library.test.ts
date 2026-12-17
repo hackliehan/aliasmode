@@ -112,3 +112,79 @@ test("Local profile saves keep or regenerate the fingerprint and session by expl
   expect(store.getSessionBundle(profileId)).toBeFalsy();
   expect(store.profileLibraryProxy(profileId)).toBe(id);
 });
+
+test("Local proxy library preflight probes alternative protocols including HTTPS and reuses saved credentials", async () => {
+  const store = new ProfileStore(":memory:");
+  const attempted: { type: string; user?: string; pass?: string }[] = [];
+  const post = async (data: unknown, acceptType: "http" | "https" | "socks5" | "dns_failed") => {
+    const response = await handleUiRequest(new Request("http://localhost/ui/api/proxy-library", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    }), { proxyEditBlocked: () => false } as unknown as Launcher, store, undefined, {
+      proxyCheck: async (spec) => {
+        attempted.push({ type: spec.type, user: spec.user, pass: spec.pass });
+        if (acceptType === "dns_failed") return { status: "failed", reason: "dns_failed", attempts: 3, successes: 0 };
+        if (spec.type === acceptType) return { status: "working", attempts: 3, successes: 3, ip: "203.0.113.9" };
+        return { status: "failed", reason: "connection_failed", attempts: 3, successes: 0 };
+      },
+    });
+    return { status: response!.status, body: await response!.json() };
+  };
+
+  // Wrong protocol (socks5) falls back to http, then discovers https works.
+  const alt = await post({ action: "preflight", proxy: { ...proxy, type: "socks5" } }, "https");
+  expect(alt.status).toBe(200);
+  expect(alt.body.preflight).toMatchObject({ ok: false, type: "socks5", alternative: { type: "https" } });
+  expect(attempted.map((a) => a.type)).toEqual(["socks5", "http", "https"]);
+
+  // DNS failure does not waste retries on alternative protocols.
+  attempted.length = 0;
+  const dns = await post({ action: "preflight", proxy: { ...proxy, type: "http" } }, "dns_failed");
+  expect(dns.status).toBe(200);
+  expect(dns.body.preflight).toMatchObject({ ok: false, type: "http" });
+  expect(dns.body.preflight.alternative).toBeUndefined();
+  expect(attempted.map((a) => a.type)).toEqual(["http"]);
+
+  // Editing an existing authenticated proxy reuses saved credentials server-side during preflight.
+  const saved = await post({ action: "save", name: "TLS", proxy }, "https");
+  expect(saved.status).toBe(200);
+  attempted.length = 0;
+  const editPreflight = await post({
+    action: "preflight",
+    id: saved.body.proxy.id,
+    proxy: { type: "https", host: proxy.host, port: "8443", user: "", pass: "" },
+  }, "https");
+  expect(editPreflight.status).toBe(200);
+  expect(editPreflight.body.preflight).toMatchObject({ ok: true });
+  expect(attempted).toEqual([{ type: "https", user: "user", pass: "secret" }]);
+  expect(JSON.stringify(editPreflight.body)).not.toContain("secret");
+});
+
+test("Local proxy library allows confirmed deletion of linked proxies when profiles are closed", async () => {
+  const { store, running, request } = fixture();
+  const first = buildNewProfile({ name: "One", proxy }, () => false);
+  const second = buildNewProfile({ name: "Two", proxy }, () => false);
+  store.upsertProfiles([first, second]);
+  const { body } = await request("proxy-library");
+  const { id } = body.proxies[0];
+
+  // Unconfirmed delete remains blocked when profiles still use the proxy.
+  expect((await request("proxy-library", { action: "delete", id })).status).toBe(400);
+
+  // Confirmed delete is still blocked while a linked profile is running.
+  running.add(first.id);
+  const blocked = await request("proxy-library", { action: "delete", id, confirmed: true });
+  expect(blocked.status).toBe(400);
+  expect(blocked.body.error).toBe("Close the profiles using this proxy before deleting it");
+
+  // Once closed, confirmed delete removes the proxy and detaches linked profiles cleanly.
+  running.clear();
+  const deleted = await request("proxy-library", { action: "delete", id, confirmed: true });
+  expect(deleted.status).toBe(200);
+  expect((await request("proxy-library")).body.proxies).toEqual([]);
+  expect(store.getProfile(first.id)?.proxy).toBeNull();
+  expect(store.getProfile(second.id)?.proxy).toBeNull();
+  expect(store.profileLibraryProxy(first.id)).toBeNull();
+  expect(store.profileLibraryProxy(second.id)).toBeNull();
+});

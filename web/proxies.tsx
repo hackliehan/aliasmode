@@ -1,4 +1,4 @@
-import { ProxyEditor, findLibraryProxy } from "./proxy-library.tsx";
+import { ProxyEditor, deleteLibraryProxy, findLibraryProxy } from "./proxy-library.tsx";
 import type { LibraryProxyView } from "../proxy-library-types.ts";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "./i18n.tsx";
@@ -417,6 +417,7 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
   const fromSaved = listMethod && source === "saved" && spare > 0;
   const chosenSaved = chosen.filter((row) => row.pool);
   const chosenUsed = chosen.filter((row) => !row.pool);
+  const chosenLibrary = library ? chosen.filter((row) => !!row.libraryId) : [];
 
   useEffect(() => () => { controller.current?.abort(); controller.current = null; }, []);
 
@@ -536,6 +537,49 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
       setRows((previous) => previous.filter((row) => !gone.has(row.key)));
       setSelected((ids) => new Set([...ids].filter((id) => !gone.has(id))));
       onChecked?.();
+    } catch (failure) { failed(current, "Delete", failure); }
+    finally { finish(current); }
+  };
+
+  const removeLibrary = async (targets: ProxyCheckView[]) => {
+    const entries = targets.filter((row): row is ProxyCheckView & { libraryId: string } => !!row.libraryId);
+    if (!entries.length) return;
+    const affectedProfiles = [...new Map(entries.flatMap((row) => row.profiles.map((profile) => [profile.id, profile] as const))).values()];
+    if (affectedProfiles.length) {
+      const prompt = entries.length === 1
+        ? [
+          t("Delete this proxy and remove it from {count} linked profiles?", { count: affectedProfiles.length }),
+          affectedProfiles.map((profile) => profile.name || profile.id).join("\n"),
+        ].join("\n\n")
+        : t("Delete {proxies} proxies and remove them from {profiles} linked profiles?", {
+          proxies: entries.length.toLocaleString(),
+          profiles: affectedProfiles.length.toLocaleString(),
+        });
+      if (!confirm(prompt)) return;
+    }
+    const current = start("saved");
+    if (!current) return;
+    let deleted = 0;
+    let firstError: string | null = null;
+    try {
+      for (const row of entries) {
+        if (current.signal.aborted) break;
+        try {
+          await deleteLibraryProxy(row.libraryId, true);
+          deleted += 1;
+        } catch (err) {
+          firstError ??= err instanceof Error ? t(err.message) : t("The saved proxies could not be deleted. Try again.");
+        }
+      }
+      if (controller.current !== current) return;
+      finish(current);
+      if (deleted > 0) {
+        setSelected(new Set());
+        onChecked?.();
+        await runList(new Set(), true);
+        await onChanged();
+      }
+      if (firstError) setError(firstError);
     } catch (failure) { failed(current, "Delete", failure); }
     finally { finish(current); }
   };
@@ -669,8 +713,11 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
       <span className="spacer" />
       <button type="button" className="btn sm" disabled={!!busy} onClick={() => void runChecks(proxyCheckTarget(chosen))}><Ico name="check" />{t("Check")}</button>
       {chosenUsed.length > 0 && <button type="button" className="btn primary sm" disabled={!!busy} onClick={() => openReplace(chosen)}><Ico name="replace" />{t("Replace…")}</button>}
-      {chosenSaved.length > 0 && <button type="button" className="btn sm proxy-delete" disabled={!!busy} onClick={() => void removeSaved(chosenSaved.map((row) => row.key))}>
-        <Ico name="trash" />{t("Delete {count} saved", { count: chosenSaved.length.toLocaleString() })}</button>}
+      {library
+        ? chosenLibrary.length > 0 && <button type="button" className="btn sm proxy-delete" disabled={!!busy} onClick={() => void removeLibrary(chosenLibrary)}>
+          <Ico name="trash" />{t("Delete {count} proxies", { count: chosenLibrary.length.toLocaleString() })}</button>
+        : chosenSaved.length > 0 && <button type="button" className="btn sm proxy-delete" disabled={!!busy} onClick={() => void removeSaved(chosenSaved.map((row) => row.key))}>
+          <Ico name="trash" />{t("Delete {count} saved", { count: chosenSaved.length.toLocaleString() })}</button>}
       <button type="button" className="btn ghost sm" onClick={() => setSelected(new Set())}>{t("Clear selection")}</button>
     </div>}
     {!target && !adding && messages}
@@ -708,10 +755,11 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
             <td className="proxy-row-actions">
               {row.proxy && row.status !== "invalid" && row.status !== "unsupported" && <button type="button" className="iconbtn" title={t("Check this proxy")} aria-label={t("Check this proxy")}
                 disabled={!!busy} onClick={() => void runChecks(proxyCheckTarget([row]))}><Ico name="check" /></button>}
-              {row.pool
-                ? <button type="button" className="iconbtn" title={t("Delete this saved proxy")} aria-label={t("Delete this saved proxy")} disabled={!!busy} onClick={() => void removeSaved([row.key])}><Ico name="trash" /></button>
-                : <button type="button" className="iconbtn" title={row.proxy ? t("Replace this proxy") : t("Add a proxy")} aria-label={row.proxy ? t("Replace this proxy") : t("Add a proxy")}
-                  disabled={!!busy} onClick={() => openReplace([row])}><Ico name="replace" /></button>}
+              {!row.pool && <button type="button" className="iconbtn" title={row.proxy ? t("Replace this proxy") : t("Add a proxy")} aria-label={row.proxy ? t("Replace this proxy") : t("Add a proxy")}
+                disabled={!!busy} onClick={() => openReplace([row])}><Ico name="replace" /></button>}
+              {library && row.libraryId
+                ? <button type="button" className="iconbtn" title={t("Delete this proxy")} aria-label={t("Delete this proxy")} disabled={!!busy} onClick={() => void removeLibrary([row])}><Ico name="trash" /></button>
+                : row.pool && <button type="button" className="iconbtn" title={t("Delete this saved proxy")} aria-label={t("Delete this saved proxy")} disabled={!!busy} onClick={() => void removeSaved([row.key])}><Ico name="trash" /></button>}
             </td>
           </tr>;
         })}
@@ -849,7 +897,12 @@ export function ProxiesPage({ library, groups, folders = [], onChanged, active, 
       <div className="modal proxy-replace proxy-add" role="dialog" aria-modal="true" aria-label={t("Proxy library")}>
         <div className="modal-body">
           <ProxyEditor previous={editing === "new" ? undefined : editing}
-            onCancel={() => setEditing(null)} onSaved={() => {
+            onCancel={() => setEditing(null)}
+            onDeleted={() => {
+              setEditing(null); setRows([]); setSelected(new Set());
+              void runList(); void onChanged(); onChecked?.();
+            }}
+            onSaved={() => {
               setEditing(null); setRows([]); setSelected(new Set());
               void runList(); void onChanged(); onChecked?.();
             }} />

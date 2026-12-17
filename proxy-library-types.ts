@@ -22,3 +22,12 @@ export interface LibraryProxyView extends Omit<LibraryProxy, "spec"> {
   authenticated: boolean;
   profiles: { id: string; name: string }[];
 }
+
+export type LibraryProxyPreflight =
+  | { ok: true; result: ProxyCheckResult }
+  | {
+    ok: false;
+    type: ProxySpec["type"];
+    result: ProxyCheckResult;
+    alternative?: { type: ProxySpec["type"]; result: ProxyCheckResult };
+  };

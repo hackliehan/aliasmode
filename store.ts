@@ -624,10 +624,26 @@ export class ProfileStore {
     finally { this.libraryInUse.delete(entry.id); }
   }
 
-  deleteLibraryProxy(id: string): boolean {
-    if (this.libraryInUse.has(id)) throw new Error("This proxy is currently being applied to a profile");
-    if (this.libraryProxyProfiles(id).length) throw new Error("Remove or replace this proxy in the profiles using it first");
-    return this.db.query("DELETE FROM proxy_library WHERE id = ?").run(id).changes === 1;
+  deleteLibraryProxy(
+    id: string,
+    options?: { detachProfiles?: boolean; blocked?: (profileId: string) => boolean },
+  ): boolean {
+    return this.transaction(() => {
+      if (this.libraryInUse.has(id)) throw new Error("This proxy is currently being applied to a profile");
+      const linked = this.libraryProxyProfiles(id);
+      if (linked.length) {
+        if (!options?.detachProfiles) throw new Error("Remove or replace this proxy in the profiles using it first");
+        if (linked.some((profile) => options.blocked?.(profile.id))) {
+          throw new Error("Close the profiles using this proxy before deleting it");
+        }
+        this.db.query(`
+          UPDATE profiles SET proxy_json = NULL, proxy_error = NULL
+          WHERE id IN (SELECT profile_id FROM profile_proxy_bindings WHERE proxy_id = ?)
+        `).run(id);
+        this.db.query("DELETE FROM profile_proxy_bindings WHERE proxy_id = ?").run(id);
+      }
+      return this.db.query("DELETE FROM proxy_library WHERE id = ?").run(id).changes === 1;
+    })();
   }
 
   saveProfileWithLibraryProxy(profile: Profile, id: string | null, resetIdentity = false): void {
