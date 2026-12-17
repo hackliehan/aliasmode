@@ -25,7 +25,7 @@ import { CartIcon, ProxyProviderOffer, ProxyStoreContext, proxyOfferUrl, type Pr
 import { ReplacementBuy, StorePage, useCloudStore } from "./store.tsx";
 import { trackStoreEvent, useStoreEvents } from "./store-events.ts";
 import { TrashPage } from "./trash.tsx";
-import { parsePastedProxy } from "./proxy-input.ts";
+import { parsePastedProxy, proxyPreflight, proxyTypeLabel, withProxyType, type ProxyKind, type ProxyPreflight } from "./proxy-input.ts";
 import { RunOnOpenField, ScriptRunPanel, ScriptsPage } from "./scripts.tsx";
 import { I18nProvider, availableLanguages, languageNativeName, useTranslation } from "./i18n.tsx";
 import { ConfirmProvider, useConfirm } from "./confirm.tsx";
@@ -36,6 +36,8 @@ import { THEME_KEY, readThemeChoice, themeCookie, type ThemeChoice } from "./the
 import {
   describeDesktopUpdateResult,
   parseDesktopUpdateResult,
+  UPDATE_SUCCESS_SHOWN_KEY,
+  updateSuccessAlreadyShown,
   type DesktopUpdateResult,
 } from "./desktop-update-result.ts";
 import {
@@ -1360,6 +1362,41 @@ function proxyFailureMessage(t: (s: string) => string, reason: ProxyCheckResult[
   return t("Proxy connection failed.");
 }
 
+type ProxyTypeHintState = Extract<ProxyPreflight, { ok: false }>;
+
+/** Shown when Save stops on a proxy that did not connect; offers the other type when that one works. */
+function ProxyTypeHint({ hint, busy, onUseType, onSaveAnyway }: {
+  hint: ProxyTypeHintState;
+  busy: boolean;
+  onUseType: (type: ProxyKind, result: ProxyCheckResult) => void;
+  onSaveAnyway: () => void;
+}) {
+  const { t } = useTranslation();
+  // Save is at the foot of a long dialog: bring the reason into view.
+  const box = useRef<HTMLDivElement>(null);
+  // A block body: scrollIntoView returns a promise in current Chromium, and React would call it as the cleanup.
+  useEffect(() => { void box.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [hint]);
+  const type = proxyTypeLabel(hint.type);
+  const other = hint.alternative ? proxyTypeLabel(hint.alternative.type) : hint.type === "socks5" ? "HTTP" : hint.type === "http" ? "SOCKS5" : null;
+  return (
+    <div ref={box} className="modal-err proxy-type-hint" role="alert">
+      <Icon name="alert" className="sm" />
+      <span>
+        <strong>{t("Proxy did not connect as {type}.", { type })}</strong>{" "}
+        {hint.alternative ? t("It works as {other}.", { other: other! }) : other ? t("Check the type, or try {other}.", { other }) : t("Check the proxy details.")}
+      </span>
+      <span className="proxy-type-actions">
+        {hint.alternative && (
+          <button type="button" className="btn sm primary" disabled={busy} onClick={() => onUseType(hint.alternative!.type, hint.alternative!.result)}>
+            {t("Use {type}", { type: other! })}
+          </button>
+        )}
+        <button type="button" className="btn sm" disabled={busy} onClick={onSaveAnyway}>{t("Save anyway")}</button>
+      </span>
+    </div>
+  );
+}
+
 function ProxyCheckFeedback({ hasProxy, state }: { hasProxy: boolean; state: ProxyCheckUiState }) {
   const { t } = useTranslation();
   if (!hasProxy) return <ProxyProviderOffer placement="profile-dialog" />;
@@ -1567,6 +1604,7 @@ function App() {
   const [bulkPreset, setBulkPreset] = useState("");
   useEffect(() => { fetchFingerprintPresets().then(setPresets).catch(() => { /* an older server has no presets */ }); }, []);
   const [createProxyCheck, setCreateProxyCheck] = useState<ProxyCheckUiState>(EMPTY_PROXY_CHECK);
+  const [createProxyHint, setCreateProxyHint] = useState<ProxyTypeHintState | null>(null);
   const createProxyCheckGeneration = useRef(0);
   const [cookieTargets, setCookieTargets] = useState<UiProfile[] | null>(null);
   const [cookieForm, setCookieForm] = useState(BLANK_COOKIE_FORM);
@@ -1586,6 +1624,7 @@ function App() {
     try { return localStorage.getItem("aliasmode.offers.xreacherDismissed") === "1"; } catch { return false; }
   });
   const [editProxyCheck, setEditProxyCheck] = useState<ProxyCheckUiState>(EMPTY_PROXY_CHECK);
+  const [editProxyHint, setEditProxyHint] = useState<ProxyTypeHintState | null>(null);
   const editProxyCheckGeneration = useRef(0);
   const [editErr, setEditErr] = useState<string | null>(null);
   const [editSaving, setEditSaving] = useState(false);
@@ -2390,8 +2429,11 @@ function App() {
     void invoke("last_update_result")
       .then((value) => {
         if (!active) return;
-        setDesktopUpdateResult(parseDesktopUpdateResult(value));
-        setDesktopUpdateResultDismissed(false);
+        const result = parseDesktopUpdateResult(value);
+        setDesktopUpdateResult(result);
+        // A successful update shows at the first start of its version only (a cookie outlives restarts).
+        setDesktopUpdateResultDismissed(updateSuccessAlreadyShown(result, readPref(UPDATE_SUCCESS_SHOWN_KEY)));
+        if (result?.state === "succeeded") writePref(UPDATE_SUCCESS_SHOWN_KEY, result.version);
       })
       .catch((error) => {
         if (active) setDesktopUpdateErr(error instanceof Error ? error.message : String(error));
@@ -3039,6 +3081,7 @@ function App() {
   const resetCreateProxyCheck = () => {
     createProxyCheckGeneration.current++;
     setCreateProxyCheck(EMPTY_PROXY_CHECK);
+    setCreateProxyHint(null);
   };
   const setF = (k: keyof typeof BLANK_FORM, v: string) => {
     if (k === "engine" || k === "chromiumRuntime") setCreateKernel("");
@@ -3179,10 +3222,21 @@ function App() {
     } catch (error) { setCreateErr(error instanceof Error ? t(error.message) : String(error)); }
     finally { setGeneratingProxySeed(false); }
   };
-  const submitCreate = async () => {
+  const submitCreate = async (force = false) => {
     setCreating(true);
     setCreateErr(null);
+    setCreateProxyHint(null);
     try {
+      const known = createProxyCheck.result?.status;
+      if (!useLocalProxyLibrary && !force && form.host.trim() && form.proxyType !== "https" && known !== "working" && known !== "unstable") {
+        const generation = ++createProxyCheckGeneration.current;
+        setCreateProxyCheck({ checking: true, result: null, error: null });
+        const verdict = await proxyPreflight({ type: form.proxyType, host: form.host, port: form.port, user: form.user, pass: form.pass }, checkProxy);
+        // A field changed during the check: that proxy is not the one on screen any more.
+        if (generation !== createProxyCheckGeneration.current) return;
+        setCreateProxyCheck({ checking: false, result: verdict.ok ? null : verdict.result, error: null });
+        if (!verdict.ok) { setCreateProxyHint(verdict); return; }
+      }
       const r = await createProfile({
         name: form.name,
         engine: form.engine,
@@ -3226,6 +3280,7 @@ function App() {
   const resetEditProxyCheck = () => {
     editProxyCheckGeneration.current++;
     setEditProxyCheck(EMPTY_PROXY_CHECK);
+    setEditProxyHint(null);
   };
   const setEF = (k: string, v: string) => {
     if (k === "proxy" || k === "proxyType") {
@@ -3378,12 +3433,30 @@ function App() {
     setEditLibraryTouched(true);
     setChooseProxyFingerprint(false);
   };
-  const saveEdit = async (newIdentity?: boolean) => {
+  const saveEdit = async (newIdentity?: boolean, force = false) => {
     if (!editId) return;
+    setEditProxyHint(null);
     const librarySelection = useLocalProxyLibrary && (editLibraryTouched || !editForm.proxyError);
     if (librarySelection && editProxyId && newIdentity === undefined) {
       setChooseProxyFingerprint(true);
       return;
+    }
+    const editProxyValue = editForm.proxy ?? "";
+    const knownEdit = editProxyCheck.result?.status;
+    if (!librarySelection && !force && editProxyChanged && editHasProxy && editForm.proxyType !== "https" && !/^\s*https:\/\//i.test(editProxyValue)
+      && knownEdit !== "working" && knownEdit !== "unstable") {
+      let proxy: ProxyCheckInput | null = null;
+      try { proxy = parsePastedProxy(editProxyValue, editForm.proxyType === "socks5" ? "socks5" : "http"); } catch { /* the save reports it */ }
+      if (proxy) {
+        const generation = ++editProxyCheckGeneration.current;
+        setEditSaving(true);
+        setEditProxyCheck({ checking: true, result: null, error: null });
+        const verdict = await proxyPreflight(proxy, checkProxy);
+        setEditSaving(false);
+        if (generation !== editProxyCheckGeneration.current) return;
+        setEditProxyCheck({ checking: false, result: verdict.ok ? null : verdict.result, error: null });
+        if (!verdict.ok) { setEditProxyHint(verdict); return; }
+      }
     }
     const fingerprintEdits = Object.fromEntries(Object.entries(editInitialFingerprint)
       .filter(([key, value]) => editForm[key] !== value)
@@ -5633,6 +5706,11 @@ function App() {
                   </div>
                 </div>
               </details>
+              {createProxyHint && (
+                <ProxyTypeHint hint={createProxyHint} busy={creating}
+                  onUseType={(type, result) => { setF("proxyType", type); setCreateProxyCheck({ checking: false, result, error: null }); }}
+                  onSaveAnyway={() => void submitCreate(true)} />
+              )}
               <ProxyCheckFeedback hasProxy={createHasProxy} state={createProxyCheck} />
               </>}
               {!appMode?.legacyRemote && (
@@ -5663,7 +5741,7 @@ function App() {
             </div>
             <div className="modal-foot">
               <button className="btn ghost" onClick={closeCreate}>{t("Cancel")}</button>
-              <button className="btn primary" disabled={creating || generatingProxySeed} onClick={submitCreate}>{creating ? t("Creating…") : t("Create profile")}</button>
+              <button className="btn primary" disabled={creating || generatingProxySeed} onClick={() => void submitCreate()}>{creating ? (createProxyCheck.checking ? t("Checking proxy…") : t("Creating…")) : t("Create profile")}</button>
             </div>
           </div>
         </div>
@@ -5798,6 +5876,15 @@ function App() {
                       {editProxyCheck.checking ? "Checking…" : t("Check proxy")}
                     </button>
                   </div>
+                  {editProxyHint && (
+                    <ProxyTypeHint hint={editProxyHint} busy={editSaving}
+                      onUseType={(type, result) => {
+                        setEF("proxy", withProxyType(editForm.proxy ?? "", type));
+                        setEF("proxyType", type);
+                        setEditProxyCheck({ checking: false, result, error: null });
+                      }}
+                      onSaveAnyway={() => void saveEdit(undefined, true)} />
+                  )}
                   <ProxyCheckFeedback hasProxy={editHasProxy} state={editProxyCheck} />
                   </>}
                   {!useLocalProxyLibrary && !isCloudMode && !appMode?.legacyRemote && (
@@ -5922,7 +6009,7 @@ function App() {
                   <button type="button" className="btn" disabled={editSaving} onClick={() => setChooseProxyFingerprint(false)}>{t("Back")}</button>
                 </div>
               </section> : <button className="btn primary" disabled={editSaving || editLoading || timezoneBusy}
-                onClick={() => void saveEdit()}>{editSaving ? t("Saving…") : t("Save changes")}</button>}
+                onClick={() => void saveEdit()}>{editSaving ? (editProxyCheck.checking ? t("Checking proxy…") : t("Saving…")) : t("Save changes")}</button>}
             </div>
           </div>
         </div>

@@ -1369,5 +1369,12 @@
   "Proxy disconnected. Restart the profile.": "代理已断开，请重启配置。",
   "Browser kernel": "浏览器内核",
   "Canvas may change when this browser restarts": "重启浏览器后，Canvas 指纹可能变化",
-  "Paste one proxy per line. Saved proxies stay in your library after assignment.": "每行一个代理。分配后仍保留在代理库中。"
+  "Paste one proxy per line. Saved proxies stay in your library after assignment.": "每行一个代理。分配后仍保留在代理库中。",
+  "Proxy did not connect as {type}.": "代理无法以 {type} 方式连接。",
+  "It works as {other}.": "以 {other} 方式可以连接。",
+  "Check the type, or try {other}.": "请检查类型，或改用 {other}。",
+  "Check the proxy details.": "请检查代理信息。",
+  "Use {type}": "使用 {type}",
+  "Save anyway": "仍然保存",
+  "Checking proxy…": "正在检查代理…"
 }

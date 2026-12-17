@@ -1369,5 +1369,12 @@
   "Edit proxy": "編輯代理",
   "Browser kernel": "瀏覽器核心",
   "Canvas may change when this browser restarts": "重新啟動瀏覽器後，Canvas 指紋可能變化",
-  "Paste one proxy per line. Saved proxies stay in your library after assignment.": "每行一個代理。分配後仍保留在代理庫中。"
+  "Paste one proxy per line. Saved proxies stay in your library after assignment.": "每行一個代理。分配後仍保留在代理庫中。",
+  "Proxy did not connect as {type}.": "代理無法以 {type} 方式連線。",
+  "It works as {other}.": "以 {other} 方式可以連線。",
+  "Check the type, or try {other}.": "請檢查類型，或改用 {other}。",
+  "Check the proxy details.": "請檢查代理資訊。",
+  "Use {type}": "使用 {type}",
+  "Save anyway": "仍然儲存",
+  "Checking proxy…": "正在檢查代理…"
 }

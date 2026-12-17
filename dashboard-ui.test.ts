@@ -77,7 +77,10 @@ test("dashboard shows curated desktop update notes and live progress", () => {
 test("dashboard shows the durable result in its banner and Updates panel", () => {
   expect(app).toContain('parseDesktopUpdateResult');
   expect(app).toContain('invoke("last_update_result")');
-  expect(app).toContain('setDesktopUpdateResult(parseDesktopUpdateResult(value))');
+  expect(app).toContain('const result = parseDesktopUpdateResult(value);');
+  expect(app).toContain('setDesktopUpdateResult(result);');
+  // The shell returns the last result at every start; a success banner shows at its version's first start only.
+  expect(app).toContain('setDesktopUpdateResultDismissed(updateSuccessAlreadyShown(result, readPref(UPDATE_SUCCESS_SHOWN_KEY)));');
   expect(app).toContain('className={`update-banner update-result ${desktopUpdateResultSummary.tone}`}');
   expect(app).toContain('aria-label={t("Dismiss last update result")}');
   expect(app).toContain('className={`update-last-result ${desktopUpdateResultSummary.tone}`}');
@@ -1163,3 +1166,13 @@ test("a full proxy string pasted into Host, Port or User fills every proxy field
   expect(app).toContain("parsePastedProxy(pasted,");
   expect(app).not.toMatch(/value=\{form\.pass\}[^>]*onPaste=\{onProxyFieldPaste\}/);
 });
+
+test("Create and Save check a new proxy first, and stop with a type hint when it does not connect", () => {
+  // A proxy that does not connect would leave the profile on this computer's timezone and language.
+  expect(app.match(/const verdict = await proxyPreflight\(/g)?.length).toBe(2);
+  expect(app).toContain("if (!verdict.ok) { setCreateProxyHint(verdict); return; }");
+  expect(app).toContain("if (!verdict.ok) { setEditProxyHint(verdict); return; }");
+  expect(app).toContain("onSaveAnyway={() => void submitCreate(true)}");
+  expect(app).toContain("onSaveAnyway={() => void saveEdit(undefined, true)}");
+});
+

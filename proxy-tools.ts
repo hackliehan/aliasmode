@@ -190,7 +190,7 @@ export async function handleProxyToolsRequest(
                 } : options.proxyCheck ? { check: options.proxyCheck, direct: async () => null } : {}),
                 extra: body.pool === undefined ? [] : pool.filter((entry) => !keys || keys.has(poolKey(entry.id))).map((entry) => ({ key: poolKey(entry.id), proxy: entry.proxy })),
                 // A background check leaves a proxy alone when its last result is recent enough.
-                ...(recent === null ? {} : { known: (proxy: ProxySpec) => { const last = saved.get(proxyId(proxy)); return last && last.checkedAt >= recent ? last : undefined; } }),
+                ...(recent === null ? {} : { known: (proxy: ProxySpec) => { const last = saved.get(proxyId(proxy)); return last && last.checkedAt > recent ? last : undefined; } }),
                 onResult(proxy, row) {
                   if (!cloud) return; // Local checks update both views in setLibraryProxyCheck.
                   if (row.status !== "working" && row.status !== "failed" && row.status !== "unstable") return;
